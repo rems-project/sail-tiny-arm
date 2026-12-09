@@ -201,6 +201,8 @@ register SCTLR_EL1 : bits(64)
 register SCTLR_EL2 : bits(64)
 register SCTLR_EL3 : bits(64)
 
+register HCR_EL2 : bits(64)
+
 $endif
 
 val rSPS : forall 'N, 'N in {8, 16, 32, 64}. (int('N)) -> bits('N)

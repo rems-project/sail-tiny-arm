@@ -45,6 +45,32 @@ function create_AccessDescriptorTTW (toplevel : bool, varange : VARange) -> Acce
   return(accdesc)
 }
 
+function effective_e2h () -> bool = {
+  HCR_EL2[34] == 0b1
+}
+
+function effective_tge () -> bool = {
+  HCR_EL2[27] == 0b1
+}
+
+function translation_regime (el : bits(2)) -> Regime = {
+  match el {
+    0b10 => if effective_e2h() then Regime_EL20 else Regime_EL2,
+    0b00 => if effective_e2h() & effective_tge() then Regime_EL20 else Regime_EL10,
+    0b01 => Regime_EL10,
+    0b11 => fail("EL3 not supported")
+  }
+}
+
+function stage1_enabled (regime : Regime, el : bits(2)) -> bool = {
+  match regime {
+    Regime_EL10 => not_bool(el == 0b00 & effective_tge() & not_bool(effective_e2h())) & (SCTLR_EL1[0] == 0b1),
+    Regime_EL20 => SCTLR_EL2[0] == 0b1,
+    Regime_EL2 => SCTLR_EL2[0] == 0b1,
+    _ => fail("Unsupported translation regime")
+  }
+}
+
 function get_VARange (va : bits(64)) -> VARange = {
   if va[48] == 0b0 then {
     VARange_LOWER
@@ -53,25 +79,57 @@ function get_VARange (va : bits(64)) -> VARange = {
   }
 }
 
-function va_out_of_range (va : bits(64)) -> bool = {
-  not_bool(va[63..48] == 0x0000 | va[63..48] == 0xFFFF)
+function regime_varange (regime : Regime, va : bits(64)) -> VARange = {
+  match regime {
+    Regime_EL2 => VARange_LOWER,
+    Regime_EL10 => get_VARange(va),
+    Regime_EL20 => get_VARange(va),
+    _ => fail("Unsupported translation regime")
+  }
 }
 
-function get_translation_base_address (varange : VARange) -> bits(56) = {
-  let ttbr : bits(64) = match varange {
-    VARange_LOWER => TTBR0_EL1,
-    VARange_UPPER => TTBR1_EL1
-  };
+function va_out_of_range (regime : Regime, va : bits(64)) -> bool = {
+  match regime {
+    Regime_EL2 => va[63..48] != 0x0000,
+    Regime_EL10 => not_bool(va[63..48] == 0x0000 | va[63..48] == 0xFFFF),
+    Regime_EL20 => not_bool(va[63..48] == 0x0000 | va[63..48] == 0xFFFF),
+    _ => fail("Unsupported translation regime")
+  }
+}
+
+function get_ttbr (regime : Regime, varange : VARange) -> bits(64) = {
+  match (regime, varange) {
+    (Regime_EL10, VARange_LOWER) => TTBR0_EL1,
+    (Regime_EL10, VARange_UPPER) => TTBR1_EL1,
+    (Regime_EL20, VARange_LOWER) => TTBR0_EL2,
+    (Regime_EL20, VARange_UPPER) => TTBR1_EL2,
+    (Regime_EL2, _) => TTBR0_EL2,
+    _ => fail("Unsupported translation regime")
+  }
+}
+
+function get_translation_base_address (regime : Regime, varange : VARange) -> bits(56) = {
+  let ttbr : bits(64) = get_ttbr(regime, varange);
   var baddr = sail_zeros(56);
   baddr[47 .. 5] = ttbr[47 .. 5];
   return baddr
 }
 
-function ASID_read () -> bits(16) = {
-  if slice(TCR_EL1, 22, 1) == sail_zeros(1) then
-    slice(TTBR0_EL1, 48, 16)
-  else
-    slice(TTBR1_EL1, 48, 16)
+function ASID_read (regime : Regime) -> bits(16) = {
+  match regime {
+    Regime_EL10 =>
+      if slice(TCR_EL1, 22, 1) == 0b0 then
+        slice(TTBR0_EL1, 48, 16)
+      else
+        slice(TTBR1_EL1, 48, 16),
+    Regime_EL20 =>
+      if slice(TCR_EL2, 22, 1) == 0b0 then
+        slice(TTBR0_EL2, 48, 16)
+      else
+        slice(TTBR1_EL2, 48, 16),
+    Regime_EL2 => 0x0000,
+    _ => fail("Unsupported translation regime")
+  }
 }
 
 function is_fault (addrdesc : AddressDescriptor) -> bool = {
@@ -83,28 +141,44 @@ function is_fault (addrdesc : AddressDescriptor) -> bool = {
 
 /* If it returns true, the access is allowed */
 function check_permission (
+  regime : Regime,
   perms : Permissions,
   accdesc : AccessDescriptor
 ) -> bool = {
-  let at_el0 = accdesc.el == 0b00;
+  match regime {
+    Regime_EL2 => {
+      if accdesc.acctype == AccessType_IFETCH then {
+        return perms.allow_unprivileged_exec;
+      };
 
-  if accdesc.acctype == AccessType_IFETCH then {
-    if at_el0 then {
-      return perms.allow_unprivileged_exec;
-    } else {
-      return perms.allow_privileged_exec;
+      if accdesc.write & not_bool(perms.allow_write) then {
+        return false;
+      };
+
+      return true;
+    },
+    _ => {
+      let at_el0 = accdesc.el == 0b00;
+
+      if accdesc.acctype == AccessType_IFETCH then {
+        if at_el0 then {
+          return perms.allow_unprivileged_exec;
+        } else {
+          return perms.allow_privileged_exec;
+        }
+      };
+
+      if accdesc.write & not_bool(perms.allow_write) then {
+        return false;
+      };
+
+      if at_el0 & not_bool(perms.allow_unprivileged_data) then {
+        return false;
+      };
+
+      return true;
     }
-  };
-
-  if accdesc.write & not_bool(perms.allow_write) then {
-    return false;
-  };
-
-  if at_el0 & not_bool(perms.allow_unprivileged_data) then {
-    return false;
-  };
-
-  return true;
+  }
 }
 
 function get_TTEntryAddress (level : range(0, 3), ia : bits(64), baseaddress : bits(56)) -> bits(56) = {
@@ -138,10 +212,10 @@ function decode_desc_type(descriptor : bits(64), level : int) -> DescriptorType 
   }
 }
 
-function pgt_walk(va : bits(64), accdesc : AccessDescriptor) -> AddressDescriptor = {
-  let varange = get_VARange(va);
+function pgt_walk(regime : Regime, va : bits(64), accdesc : AccessDescriptor) -> AddressDescriptor = {
+  let varange = regime_varange(regime, va);
 
-  let baseaddress = get_translation_base_address(varange);
+  let baseaddress = get_translation_base_address(regime, varange);
   var descaddress = get_TTEntryAddress(0, va, baseaddress);
 
   // Address descriptor to be returned from the page table walk
@@ -159,7 +233,7 @@ function pgt_walk(va : bits(64), accdesc : AccessDescriptor) -> AddressDescripto
     match decode_desc_type(descriptor, level) {
       DescriptorType_Table => {
         let perms = extract_perms_table(descriptor);
-        if not_bool(check_permission(perms, accdesc)) then {
+        if not_bool(check_permission(regime, perms, accdesc)) then {
           addrdesc.fault.statuscode = Fault_Permission;
           return addrdesc
         };
@@ -181,7 +255,7 @@ function pgt_walk(va : bits(64), accdesc : AccessDescriptor) -> AddressDescripto
         };
 
         let perms = extract_perms_leaf(descriptor);
-        if not_bool(check_permission(perms, accdesc)) then {
+        if not_bool(check_permission(regime, perms, accdesc)) then {
           addrdesc.fault.statuscode = Fault_Permission;
           return addrdesc
         };
@@ -189,6 +263,13 @@ function pgt_walk(va : bits(64), accdesc : AccessDescriptor) -> AddressDescripto
         let offset = 12 + (3 - level) * 9;
         let out_pa = 0x00 @ descriptor[47..offset] @ va[offset - 1 .. 0];
         addrdesc.paddress.address = out_pa;
+        addrdesc.tlbcontext.includes_s1_name = true;
+        addrdesc.tlbcontext.ia = va;
+        addrdesc.tlbcontext.level = level;
+        addrdesc.tlbcontext.nG = match regime {
+          Regime_EL2 => 0b0,
+          _ => descriptor[11..11]
+        };
         return addrdesc
       },
       DescriptorType_Invalid => {
@@ -216,14 +297,28 @@ function take_exception(target_el : bits(2), fault : option(FaultRecord)) -> uni
       0x400
     };
 
-  /* Jump to vector exception handler */
-  _PC = VBAR_EL1[63..12] @ vect_offset;
- 
-  /* Save PSTATE to SPSR_EL1 */
-  SPSR_EL1 = sail_zeros(32)@NZCV@sail_zeros(18)@DAIF@0b00@CurrentEL@0b0@SPSel;
+  let spsr_val = sail_zeros(32)@NZCV@sail_zeros(18)@DAIF@0b00@CurrentEL@0b0@SPSel;
 
-  /* Transition to EL1 and use SP_EL1 and mask interrupts*/
-  CurrentEL = 0b01;
+  match target_el {
+    0b01 => {
+      /* Jump to EL1 vector exception handler */
+      _PC = VBAR_EL1[63..12] @ vect_offset;
+      /* Save PSTATE to SPSR_EL1 */
+      SPSR_EL1 = spsr_val;
+      /* Transition to EL1 and use SP_EL1 and mask interrupts */
+      CurrentEL = 0b01;
+    },
+    0b10 => {
+      /* Jump to EL2 vector exception handler */
+      _PC = VBAR_EL2[63..12] @ vect_offset;
+      /* Save PSTATE to SPSR_EL2 */
+      SPSR_EL2 = spsr_val;
+      /* Transition to EL2 and use SP_EL2 and mask interrupts */
+      CurrentEL = 0b10;
+    },
+    _ => fail("Unsupported target exception level")
+  };
+
   SPSel = 0b1;
   DAIF = 0b1111;
 }
@@ -232,7 +327,13 @@ function handle_fault (addrdesc : AddressDescriptor) -> unit = {
   let fault : FaultRecord = addrdesc.fault;
   let vaddress = addrdesc.vaddress;
   let source_el = fault.access.el;
-  let target_el = 0b01; // We're handling at EL1
+  let regime = addrdesc.tlbcontext.regime;
+  let target_el : bits(2) =
+    if regime == Regime_EL2 | regime == Regime_EL20 | (source_el == 0b00 & effective_tge()) then {
+      0b10
+    } else {
+      0b01
+    };
 
   // Determine Exception Class (EC)
   var ec = 0b000000;
@@ -273,32 +374,38 @@ function handle_fault (addrdesc : AddressDescriptor) -> unit = {
   // Build ISS (Instruction Specific Syndrome)
   let wnr = if fault.write then 0b1 else 0b0;
   let iss = sail_zero_extend(wnr @ dfsc, 25);
-  ESR_EL1 = sail_zero_extend((ec @ il) @ iss, 64);
-  FAR_EL1 = vaddress;
-  ELR_EL1 = _PC;
+  let esr = sail_zero_extend((ec @ il) @ iss, 64);
+
+  if target_el == 0b10 then {
+    ESR_EL2 = esr;
+    FAR_EL2 = vaddress;
+    ELR_EL2 = _PC;
+  } else {
+    ESR_EL1 = esr;
+    FAR_EL1 = vaddress;
+    ELR_EL1 = _PC;
+  };
 
   take_exception(target_el, Some(fault))
 }
 
 function translate_address(va, access_size, accdesc) = {
-  // Check SCTLR_EL1.M to check if MMU is enabled
-  if SCTLR_EL1[0] == 0b0 then {
+  let regime = translation_regime(accdesc.el);
+
+  if not_bool(stage1_enabled(regime, accdesc.el)) then {
     return Some(truncate(va, addr_size'))
   };
 
   // Announce translation start
-  let cnp =
-    if get_VARange(va) == VARange_LOWER then {
-      slice(TTBR0_EL1, 0, 1)
-    } else {
-      slice(TTBR1_EL1, 0, 1)
-    };
+  let varange = regime_varange(regime, va);
+  let cnp = slice(get_ttbr(regime, varange), 0, 1);
+  let asid = ASID_read(regime);
 
   let tsi : TranslationStartInfo = struct {
     ss = SS_NonSecure,
-    regime = Regime_EL10,
+    regime = regime,
     vmid = 0x0000,
-    asid = ASID_read(),
+    asid = asid,
     va = va,
     cnp = cnp,
     accdesc = accdesc,
@@ -306,18 +413,22 @@ function translate_address(va, access_size, accdesc) = {
   };
   sail_translation_start(tsi);
 
-  let addrdesc =
-    if va_out_of_range(va) then {
-      var addrdesc = base_AddressDescriptor(accdesc);
-      addrdesc.vaddress = va;
-      addrdesc.fault.statuscode = Fault_Translation;
-      addrdesc.fault.write = accdesc.write;
-      addrdesc.fault.access = accdesc;
-      addrdesc
+  var addrdesc =
+    if va_out_of_range(regime, va) then {
+      var ad = base_AddressDescriptor(accdesc);
+      ad.vaddress = va;
+      ad.fault.statuscode = Fault_Translation;
+      ad.fault.write = accdesc.write;
+      ad.fault.access = accdesc;
+      ad
     } else {
       // Actual translation
-      pgt_walk(va, accdesc)
+      pgt_walk(regime, va, accdesc)
     };
+
+  addrdesc.tlbcontext.regime = regime;
+  addrdesc.tlbcontext.asid = asid;
+  addrdesc.tlbcontext.cnp = cnp;
 
   // Announce result
   sail_translation_end(addrdesc);

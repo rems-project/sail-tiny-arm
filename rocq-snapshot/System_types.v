@@ -2571,6 +2571,60 @@ Definition addr_space : Type := PASpace.
 
 Definition abort : Type := Fault.
 
+Inductive TLBITarget := TLBITarget_E1 | TLBITarget_ALLE1 | TLBITarget_E2.
+Definition num_of_TLBITarget (arg_ : TLBITarget) : Z :=
+   match arg_ with | TLBITarget_E1 => 0 | TLBITarget_ALLE1 => 1 | TLBITarget_E2 => 2 end.
+
+Definition TLBITarget_of_num (arg_ : Z) (*(0 <=? arg_) && (arg_ <=? 2)*) : TLBITarget :=
+   let l__0 := arg_ in
+   if Z.eqb (l__0) (0) then TLBITarget_E1
+   else if Z.eqb (l__0) (1) then TLBITarget_ALLE1
+   else TLBITarget_E2.
+
+Lemma TLBITarget_num_of_roundtrip (x : TLBITarget) : TLBITarget_of_num (num_of_TLBITarget x) = x.
+  destruct x; reflexivity.
+Qed.
+Lemma num_of_TLBITarget_injective (x y : TLBITarget) : num_of_TLBITarget x = num_of_TLBITarget y -> x = y.
+  intro.
+  rewrite <- (TLBITarget_num_of_roundtrip x).
+  rewrite <- (TLBITarget_num_of_roundtrip y).
+  congruence.
+Qed.
+Definition TLBITarget_eq_dec (x y : TLBITarget) : {x = y} + {x <> y}.
+  refine (match Z.eq_dec (num_of_TLBITarget x) (num_of_TLBITarget y) with
+  | left e => left (num_of_TLBITarget_injective x y e)
+  | right ne => right _
+  end).
+  congruence.
+Defined.
+Definition TLBITarget_beq (x y : TLBITarget) : bool :=
+  Z.eqb (num_of_TLBITarget x) (num_of_TLBITarget y).
+Lemma TLBITarget_beq_iff x y : TLBITarget_beq x y = true <-> x = y.
+  unfold TLBITarget_beq.
+  rewrite Z.eqb_eq.
+  split; [apply num_of_TLBITarget_injective | congruence].
+Qed.
+Lemma TLBITarget_beq_refl x : TLBITarget_beq x x = true.
+apply TLBITarget_beq_iff; reflexivity.
+Qed.
+#[export]
+Instance Decidable_eq_TLBITarget : EqDecision TLBITarget := TLBITarget_eq_dec.
+#[export]
+Instance Countable_TLBITarget : Countable TLBITarget.
+refine {|
+  encode x := encode (num_of_TLBITarget x);
+  decode x := z ← decode x; mret (TLBITarget_of_num z);
+|}.
+abstract (
+  intro s; rewrite decode_encode;
+  simpl;
+  rewrite TLBITarget_num_of_roundtrip;
+  reflexivity).
+Defined.
+#[export]
+Instance dummy_TLBITarget : Inhabited TLBITarget := { inhabitant := TLBITarget_E1 }.
+
+
 Record Permissions := {
   Permissions_allow_write : bool;
   Permissions_allow_unprivileged_data : bool;
@@ -2927,10 +2981,12 @@ Inductive ast :=
 | ConditionalBranch : (bits 64 * cond) -> ast
 | PCRelativeAddress : (bool * reg_index * bits 64) -> ast
 | BranchRegister : reg_index -> ast
-| TLBInvalidation : (TLBIOp * Shareability * TLBILevel * reg_index) -> ast
+| TLBInvalidation : (TLBIOp * Shareability * TLBILevel * TLBITarget * reg_index) -> ast
 | SupervisorCall : bits 16 -> ast
+| HypervisorCall : bits 16 -> ast
 | ExceptionReturn : unit -> ast
-| SystemRegisterMove : (bool * SysRegID * reg_index) -> ast.
+| SystemRegisterMove : (bool * SysRegID * reg_index) -> ast
+| SysRegImm : (bits 3 * bits 4 * bits 3) -> ast.
 Arguments ast : clear implicits.
 
 Definition sail_ast_encode (x : ast) := match x with
@@ -2953,8 +3009,10 @@ Definition sail_ast_encode (x : ast) := match x with
   | BranchRegister x' => encode (16, encode x')
   | TLBInvalidation x' => encode (17, encode x')
   | SupervisorCall x' => encode (18, encode x')
-  | ExceptionReturn x' => encode (19, encode x')
-  | SystemRegisterMove x' => encode (20, encode x') end.
+  | HypervisorCall x' => encode (19, encode x')
+  | ExceptionReturn x' => encode (20, encode x')
+  | SystemRegisterMove x' => encode (21, encode x')
+  | SysRegImm x' => encode (22, encode x') end.
 Definition sail_ast_decode x : option ast := match decode x with
   | Some (0, x') => Load <$> decode x'
   | Some (1, x') => Store <$> decode x'
@@ -2975,13 +3033,15 @@ Definition sail_ast_decode x : option ast := match decode x with
   | Some (16, x') => BranchRegister <$> decode x'
   | Some (17, x') => TLBInvalidation <$> decode x'
   | Some (18, x') => SupervisorCall <$> decode x'
-  | Some (19, x') => ExceptionReturn <$> decode x'
-  | Some (20, x') => SystemRegisterMove <$> decode x'
+  | Some (19, x') => HypervisorCall <$> decode x'
+  | Some (20, x') => ExceptionReturn <$> decode x'
+  | Some (21, x') => SystemRegisterMove <$> decode x'
+  | Some (22, x') => SysRegImm <$> decode x'
   | _ => None end.
 Lemma sail_ast_decode_encode : forall (x : ast), sail_ast_decode (sail_ast_encode x)  = Some x.
 Proof.
   unfold sail_ast_decode, sail_ast_encode;
-  intros [x|x|x|x|x|x|x|x|x|x|x|x|x|x|x|x|x|x|x|x|x]; rewrite !decode_encode; reflexivity.
+  intros [x|x|x|x|x|x|x|x|x|x|x|x|x|x|x|x|x|x|x|x|x|x|x]; rewrite !decode_encode; reflexivity.
 Qed.
 
 #[export]
@@ -3275,6 +3335,7 @@ Variant register_bitvector_64 :=
   | SCTLR_EL1
   | SCTLR_EL2
   | SCTLR_EL3
+  | HCR_EL2
 .
 
 Definition num_of_register_bitvector_64 (r : register_bitvector_64) : Z :=
@@ -3349,6 +3410,7 @@ Definition num_of_register_bitvector_64 (r : register_bitvector_64) : Z :=
   | SCTLR_EL1 => 67
   | SCTLR_EL2 => 68
   | SCTLR_EL3 => 69
+  | HCR_EL2 => 70
   end.
 Definition register_bitvector_64_of_num (i : Z) : register_bitvector_64 :=
   match i with
@@ -3422,6 +3484,7 @@ Definition register_bitvector_64_of_num (i : Z) : register_bitvector_64 :=
   | 67 => SCTLR_EL1
   | 68 => SCTLR_EL2
   | 69 => SCTLR_EL3
+  | 70 => HCR_EL2
   | _ => _PC
   end.
 Lemma register_bitvector_64_num_of_roundtrip (x : register_bitvector_64) : register_bitvector_64_of_num (num_of_register_bitvector_64 x) = x.
@@ -3522,7 +3585,8 @@ Definition register_bitvector_64_list : list (string * register_bitvector_64) :=
   ("VTCR_EL2", VTCR_EL2);
   ("SCTLR_EL1", SCTLR_EL1);
   ("SCTLR_EL2", SCTLR_EL2);
-  ("SCTLR_EL3", SCTLR_EL3)
+  ("SCTLR_EL3", SCTLR_EL3);
+  ("HCR_EL2", HCR_EL2)
 ].
 
 Instance Decidable_eq_register_bitvector_64 : EqDecision register_bitvector_64 := register_bitvector_64_eq_dec.
@@ -3861,6 +3925,8 @@ Definition SCTLR_EL2_ref : register_ref _ :=
   Build_register_ref register type_of_register _ "SCTLR_EL2" SCTLR_EL2 (fun x => x) (fun x => x).
 Definition SCTLR_EL3_ref : register_ref _ :=
   Build_register_ref register type_of_register _ "SCTLR_EL3" SCTLR_EL3 (fun x => x) (fun x => x).
+Definition HCR_EL2_ref : register_ref _ :=
+  Build_register_ref register type_of_register _ "HCR_EL2" HCR_EL2 (fun x => x) (fun x => x).
 Instance dummy_register_bitvector_64 : Inhabited (register_ref _) := populate _PC_ref.
 
 

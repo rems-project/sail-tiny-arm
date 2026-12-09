@@ -368,10 +368,17 @@ function dataSynchronizationBarrer(domain, types) = sail_barrier(
 function instructionSynchronizationBarrier() = sail_barrier(Barrier_ISB())
 
 $ifdef SYSTEM_TINY_ARM
-val reportTLBI : (TLBIOp, Shareability, TLBILevel, option(bits(64)), option(bits(16))) -> unit
+enum TLBITarget = {
+  TLBITarget_E1,
+  TLBITarget_ALLE1,
+  TLBITarget_E2
+}
 
-function reportTLBI(op, shareability, level, addr, asid) = {
+val reportTLBI : (TLBIOp, Shareability, TLBILevel, Regime, option(bits(64)), option(bits(16))) -> unit
+
+function reportTLBI(op, shareability, level, regime, addr, asid) = {
   var r = base_TLBIRecord(op);
+  r.regime = regime;
   r.level = level;
   r.address = match addr {
     Some(addr) => addr,

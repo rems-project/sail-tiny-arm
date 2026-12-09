@@ -1,6 +1,6 @@
 $ifdef SYSTEM_TINY_ARM
 /* TLBI */
-union clause ast = TLBInvalidation : (TLBIOp, Shareability, TLBILevel, reg_index)
+union clause ast = TLBInvalidation : (TLBIOp, Shareability, TLBILevel, TLBITarget, reg_index)
 
 val decodeTLBI : (bits(3), bits(4), bits(4), bits(3), bits(5)) -> ast
 function clause decode (0b1101010100001@(op1:bits(3))@(CRn:bits(4))@(CRm:bits(4))@(op2:bits(3))@(Rt:bits(5))) = {
@@ -9,29 +9,40 @@ function clause decode (0b1101010100001@(op1:bits(3))@(CRn:bits(4))@(CRm:bits(4)
 
 function decodeTLBI(op1, CRn, CRm, op2, Rt) = {
   let t : reg_index = unsigned(Rt);
-  let (tlbi_op, shareability, level) : (TLBIOp, Shareability, TLBILevel) =
+  let (tlbi_op, shareability, level, target) : (TLBIOp, Shareability, TLBILevel, TLBITarget) =
     match (op1, CRn, CRm, op2) {
-      /* TLBI ALL (TLBI ALLE1) */
-      (0b100, 0b1000, 0b0111, 0b100) => (TLBIOp_ALL, Shareability_NSH, TLBILevel_Any),
-      /* TLBI by VMID, all ASIDs (TLBI VMALLE1IS) */
-      (0b000, 0b1000, 0b0011, 0b000) => (TLBIOp_VMALL, Shareability_ISH, TLBILevel_Any),
-      /* TLBI by VA (TLBI VAE1IS) */
-      (0b000, 0b1000, 0b0011, 0b001) => (TLBIOp_VA, Shareability_ISH, TLBILevel_Any),
-      /* TLBI by VA (TLBI VAE1) */
-      (0b000, 0b1000, 0b0111, 0b001) => (TLBIOp_VA, Shareability_NSH, TLBILevel_Any),
-      /* TLBI by ASID (TLBI ASIDE1IS) */
-      (0b000, 0b1000, 0b0011, 0b010) => (TLBIOp_ASID, Shareability_ISH, TLBILevel_Any),
-      /* TLBI by VA, all ASIDs (TLBI VAAE1IS) */
-      (0b000, 0b1000, 0b0011, 0b011) => (TLBIOp_VAA, Shareability_ISH, TLBILevel_Any),
-      /* TLBI by VA, last-level only (TLBI VALE1IS) */
-      (0b000, 0b1000, 0b0011, 0b101) => (TLBIOp_VA, Shareability_ISH, TLBILevel_Last),
-      /* TLBI by VA, all ASIDs, last-level only (TLBI VAALE1IS) */
-      (0b000, 0b1000, 0b0011, 0b111) => (TLBIOp_VAA, Shareability_ISH, TLBILevel_Last),
-      /* TLBI by VA, all ASIDs (TLBI VAAE1) */
-      (0b000, 0b1000, 0b0111, 0b011) => (TLBIOp_VAA, Shareability_NSH, TLBILevel_Any),
+      /* TLBI ALL EL1 (TLBI ALLE1, TLBI ALLE1IS) */
+      (0b100, 0b1000, 0b0111, 0b100) => (TLBIOp_ALL, Shareability_NSH, TLBILevel_Any, TLBITarget_ALLE1),
+      (0b100, 0b1000, 0b0011, 0b100) => (TLBIOp_ALL, Shareability_ISH, TLBILevel_Any, TLBITarget_ALLE1),
+      /* TLBI ALL EL2 (TLBI ALLE2, TLBI ALLE2IS) */
+      (0b100, 0b1000, 0b0111, 0b000) => (TLBIOp_ALL, Shareability_NSH, TLBILevel_Any, TLBITarget_E2),
+      (0b100, 0b1000, 0b0011, 0b000) => (TLBIOp_ALL, Shareability_ISH, TLBILevel_Any, TLBITarget_E2),
+      /* TLBI EL2 by VA (TLBI VAE2, TLBI VAE2IS, TLBI VALE2, TLBI VALE2IS) */
+      (0b100, 0b1000, 0b0111, 0b001) => (TLBIOp_VA, Shareability_NSH, TLBILevel_Any, TLBITarget_E2),
+      (0b100, 0b1000, 0b0011, 0b001) => (TLBIOp_VA, Shareability_ISH, TLBILevel_Any, TLBITarget_E2),
+      (0b100, 0b1000, 0b0111, 0b101) => (TLBIOp_VA, Shareability_NSH, TLBILevel_Last, TLBITarget_E2),
+      (0b100, 0b1000, 0b0011, 0b101) => (TLBIOp_VA, Shareability_ISH, TLBILevel_Last, TLBITarget_E2),
+      /* TLBI by VMID, all ASIDs (TLBI VMALLE1, TLBI VMALLE1IS) */
+      (0b000, 0b1000, 0b0111, 0b000) => (TLBIOp_VMALL, Shareability_NSH, TLBILevel_Any, TLBITarget_E1),
+      (0b000, 0b1000, 0b0011, 0b000) => (TLBIOp_VMALL, Shareability_ISH, TLBILevel_Any, TLBITarget_E1),
+      /* TLBI by VA (TLBI VAE1IS, TLBI VAE1) */
+      (0b000, 0b1000, 0b0011, 0b001) => (TLBIOp_VA, Shareability_ISH, TLBILevel_Any, TLBITarget_E1),
+      (0b000, 0b1000, 0b0111, 0b001) => (TLBIOp_VA, Shareability_NSH, TLBILevel_Any, TLBITarget_E1),
+      /* TLBI by ASID (TLBI ASIDE1IS, TLBI ASIDE1) */
+      (0b000, 0b1000, 0b0011, 0b010) => (TLBIOp_ASID, Shareability_ISH, TLBILevel_Any, TLBITarget_E1),
+      (0b000, 0b1000, 0b0111, 0b010) => (TLBIOp_ASID, Shareability_NSH, TLBILevel_Any, TLBITarget_E1),
+      /* TLBI by VA, all ASIDs (TLBI VAAE1IS, TLBI VAAE1) */
+      (0b000, 0b1000, 0b0011, 0b011) => (TLBIOp_VAA, Shareability_ISH, TLBILevel_Any, TLBITarget_E1),
+      (0b000, 0b1000, 0b0111, 0b011) => (TLBIOp_VAA, Shareability_NSH, TLBILevel_Any, TLBITarget_E1),
+      /* TLBI by VA, last-level only (TLBI VALE1IS, TLBI VALE1) */
+      (0b000, 0b1000, 0b0011, 0b101) => (TLBIOp_VA, Shareability_ISH, TLBILevel_Last, TLBITarget_E1),
+      (0b000, 0b1000, 0b0111, 0b101) => (TLBIOp_VA, Shareability_NSH, TLBILevel_Last, TLBITarget_E1),
+      /* TLBI by VA, all ASIDs, last-level only (TLBI VAALE1IS, TLBI VAALE1) */
+      (0b000, 0b1000, 0b0011, 0b111) => (TLBIOp_VAA, Shareability_ISH, TLBILevel_Last, TLBITarget_E1),
+      (0b000, 0b1000, 0b0111, 0b111) => (TLBIOp_VAA, Shareability_NSH, TLBILevel_Last, TLBITarget_E1),
       _ => fail("Unsupported TLBI operation encoding")
     };
-  TLBInvalidation(tlbi_op, shareability, level, t)
+  TLBInvalidation(tlbi_op, shareability, level, target, t)
 }
 
 function decodeASID(v: bits(64)) -> bits(16) = v[63..48]
@@ -39,8 +50,17 @@ function decodeASID(v: bits(64)) -> bits(16) = v[63..48]
 function decodeVA(v: bits(64)) -> bits(64) =
   sail_zero_extend(v[43..0] @ 0x000, 64)
 
-function clause execute TLBInvalidation(op, shareability, level, t) = {
+function clause execute TLBInvalidation(op, shareability, level, target, t) = {
   _PC = _PC + 4;
+
+  let regime : Regime =
+    match target {
+      TLBITarget_E1 =>
+        if CurrentEL == 0b10 & effective_e2h() & effective_tge() then Regime_EL20 else Regime_EL10,
+      TLBITarget_ALLE1 => Regime_EL10,
+      TLBITarget_E2 =>
+        if effective_e2h() then Regime_EL20 else Regime_EL2
+    };
 
   let (va, asid) : (option(bits(64)), option(bits(16))) =
     match op {
@@ -48,13 +68,15 @@ function clause execute TLBInvalidation(op, shareability, level, t) = {
       TLBIOp_VMALL => (None(), None()),
       TLBIOp_VA => {
         let v = X(t);
-        (Some(decodeVA(v)), Some(decodeASID(v)))
+        let asid_opt : option(bits(16)) =
+          if regime == Regime_EL2 then None() else Some(decodeASID(v));
+        (Some(decodeVA(v)), asid_opt)
       },
       TLBIOp_ASID => (None(), Some(decodeASID(X(t)))),
       TLBIOp_VAA => (Some(decodeVA(X(t))), None()),
       _ => return ()
     };
-  reportTLBI(op, shareability, level, va, asid);
+  reportTLBI(op, shareability, level, regime, va, asid);
 }
 
 
@@ -67,22 +89,53 @@ function clause decode (0b11010100000@(imm16:bits(16))@0b00001) = {
 }
 
 function clause execute SupervisorCall(imm16) = {
-  let target_el = 0b01; /* SVC always targets EL1 */
+  let target_el : bits(2) =
+    if CurrentEL == 0b10 | (CurrentEL == 0b00 & effective_tge()) then 0b10 else 0b01;
 
-  /* Save return address (next instruction after SVC) - must be done before _PC is modified */
-  ELR_EL1 = _PC + 4;
-
-  /* Build ESR_EL1: EC=0b010101 (SVC from AArch64), IL=1, ISS=imm16 */
+  /* Build ESR: EC=0b010101 (SVC from AArch64), IL=1, ISS=imm16 */
   let ec : bits(6) = 0b010101;
   let il = 0b1;
   let iss : bits(25) = sail_zero_extend(imm16, 25);
-  ESR_EL1 = sail_zero_extend((ec @ il) @ iss, 64);
+  let esr = sail_zero_extend((ec @ il) @ iss, 64);
+
+  /* Save return address (next instruction after SVC) - must be done before _PC is modified */
+  if target_el == 0b10 then {
+    ELR_EL2 = _PC + 4;
+    ESR_EL2 = esr;
+  } else {
+    ELR_EL1 = _PC + 4;
+    ESR_EL1 = esr;
+  };
 
   take_exception(target_el, None())
 }
 
 
-/* Exception Return (ERET) - EL1 only */
+/* Hypervisor Call (HVC) */
+union clause ast = HypervisorCall : bits(16)
+
+/* HVC #imm16: 1101 0100 000 imm16 000 10 */
+function clause decode (0b11010100000@(imm16:bits(16))@0b00010) = {
+  HypervisorCall(imm16)
+}
+
+function clause execute HypervisorCall(imm16) = {
+  assert (CurrentEL != 0b00, "Trying to execute HVC from EL0, fault not implemented");
+
+  /* Save return address (next instruction after HVC) - must be done before _PC is modified */
+  ELR_EL2 = _PC + 4;
+
+  /* Build ESR_EL2: EC=0b010110 (HVC from AArch64), IL=1, ISS=imm16 */
+  let ec : bits(6) = 0b010110;
+  let il = 0b1;
+  let iss : bits(25) = sail_zero_extend(imm16, 25);
+  ESR_EL2 = sail_zero_extend((ec @ il) @ iss, 64);
+
+  take_exception(0b10, None())
+}
+
+
+/* Exception Return (ERET) - EL1 and EL2 */
 union clause ast = ExceptionReturn : unit
 
 /* ERET: 1101 0110 1001 1111 0000 0011 1110 0000 */
@@ -92,15 +145,21 @@ function clause decode (0b11010110100111110000001111100000) = {
 
 function clause execute ExceptionReturn() = {
   assert (CurrentEL != 0b00, "Trying to ERET from EL0, fault not implemented");
+  let (elr, spsr) : (bits(64), bits(64)) =
+    match CurrentEL {
+      0b01 => (ELR_EL1, SPSR_EL1),
+      0b10 => (ELR_EL2, SPSR_EL2),
+      _ => fail("EL3 not supported")
+    };
+
   /* Set PC to the exception link register (no +4 increment) */
-  _PC = ELR_EL1;
+  _PC = elr;
   sail_return_exception(());
 
-  /* Read saved program status register */
-  let spsr = SPSR_EL1;
+  /* Check saved program status register */
   assert (spsr[4..4] == 0b0, "AArch32 not supported");
-  assert (spsr[3..2] == 0b00 | spsr[3..2] == 0b01,
-          "EL2 and EL3 not supported");
+  assert (unsigned(spsr[3..2]) <= unsigned(CurrentEL),
+          "Cannot ERET to a higher exception level");
   assert (spsr[3..0] != 0b0001, "Can't have SPSel set to 1 in EL0");
 
   NZCV = spsr[31..28];
@@ -168,6 +227,17 @@ function read_sys_reg(sys_reg_id) = {
     0b11@0b000@0b1100@0b0000@0b000 => { check_sys_reg_el(0b01); sail_sys_reg_read(sys_reg_id, ref VBAR_EL1) },
     0b11@0b011@0b0100@0b0010@0b000 => { check_sys_reg_el(0b00); sail_zero_extend(NZCV @ 0x0000000, 64) },
     0b11@0b011@0b0100@0b0010@0b001 => { check_daif_access(); sail_zero_extend(DAIF @ 0b000000, 64) },
+    /* EL2 system registers (op1 = 0b100) */
+    0b11@0b100@0b0001@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref SCTLR_EL2) },
+    0b11@0b100@0b0001@0b0001@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref HCR_EL2) },
+    0b11@0b100@0b0010@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref TTBR0_EL2) },
+    0b11@0b100@0b0010@0b0000@0b001 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref TTBR1_EL2) },
+    0b11@0b100@0b0010@0b0000@0b010 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref TCR_EL2) },
+    0b11@0b100@0b0100@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref SPSR_EL2) },
+    0b11@0b100@0b0100@0b0000@0b001 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref ELR_EL2) },
+    0b11@0b100@0b0101@0b0010@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref ESR_EL2) },
+    0b11@0b100@0b0110@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref FAR_EL2) },
+    0b11@0b100@0b1100@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref VBAR_EL2) },
     _ => fail("Unsupported System Register")
   }
 }
@@ -193,6 +263,17 @@ function write_sys_reg(sys_reg_id, value) = {
     0b11@0b000@0b1100@0b0000@0b000 => { check_sys_reg_el(0b01); sail_sys_reg_write(sys_reg_id, ref VBAR_EL1, value) },
     0b11@0b011@0b0100@0b0010@0b000 => { check_sys_reg_el(0b00); NZCV = value[31..28] },
     0b11@0b011@0b0100@0b0010@0b001 => { check_daif_access(); DAIF = value[9..6] },
+    /* EL2 system registers (op1 = 0b100) */
+    0b11@0b100@0b0001@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref SCTLR_EL2, value) },
+    0b11@0b100@0b0001@0b0001@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref HCR_EL2, value) },
+    0b11@0b100@0b0010@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref TTBR0_EL2, value) },
+    0b11@0b100@0b0010@0b0000@0b001 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref TTBR1_EL2, value) },
+    0b11@0b100@0b0010@0b0000@0b010 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref TCR_EL2, value) },
+    0b11@0b100@0b0100@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref SPSR_EL2, value) },
+    0b11@0b100@0b0100@0b0000@0b001 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref ELR_EL2, value) },
+    0b11@0b100@0b0101@0b0010@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref ESR_EL2, value) },
+    0b11@0b100@0b0110@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref FAR_EL2, value) },
+    0b11@0b100@0b1100@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref VBAR_EL2, value) },
     _ => fail("Unsupported System Register")
   }
 }
