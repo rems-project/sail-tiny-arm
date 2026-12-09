@@ -374,9 +374,9 @@ enum TLBITarget = {
   TLBITarget_E2
 }
 
-val reportTLBI : (TLBIOp, Shareability, TLBILevel, Regime, option(bits(64)), option(bits(16))) -> unit
+val reportTLBI : (TLBIOp, Shareability, TLBILevel, Regime, option(bits(64)), option(bits(16)), option(bits(16))) -> unit
 
-function reportTLBI(op, shareability, level, regime, addr, asid) = {
+function reportTLBI(op, shareability, level, regime, addr, asid, vmid) = {
   var r = base_TLBIRecord(op);
   r.regime = regime;
   r.level = level;
@@ -386,6 +386,10 @@ function reportTLBI(op, shareability, level, regime, addr, asid) = {
   };
   r.asid = match asid {
     Some(asid) => asid,
+    None() => 0x0000
+  };
+  r.vmid = match vmid {
+    Some(vmid) => vmid,
     None() => 0x0000
   };
 

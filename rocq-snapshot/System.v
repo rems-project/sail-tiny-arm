@@ -964,7 +964,7 @@ Definition undefined_TLBITarget '(tt : unit) : M (TLBITarget) :=
 
 Definition reportTLBI
 (op : TLBIOp) (shareability : Shareability) (level : TLBILevel) (regime : Regime)
-(addr : option (mword 64)) (asid : option (mword 16))
+(addr : option (mword 64)) (asid : option (mword 16)) (vmid : option (mword 16))
 : M (unit) :=
    let r := base_TLBIRecord (op) in
    let r : TLBIRecord := r <|TLBIRecord_regime := regime|> in
@@ -976,6 +976,9 @@ Definition reportTLBI
    let r : TLBIRecord :=
      r
      <|TLBIRecord_asid := match asid with | Some asid => asid | None => (Ox"0000") end|> in
+   let r : TLBIRecord :=
+     r
+     <|TLBIRecord_vmid := match vmid with | Some vmid => vmid | None => (Ox"0000") end|> in
    (sail_tlbi (({| TLBIInfo_rec := r;  TLBIInfo_shareability := shareability |})))
     : M (unit).
 
@@ -1003,6 +1006,30 @@ Definition extract_perms_leaf (descriptor : mword 64) : Permissions :=
       Permissions_allow_unprivileged_exec := eq_vec ((access_vec_dec (descriptor) (54))) (('b"0"));
       Permissions_allow_privileged_exec := eq_vec ((access_vec_dec (descriptor) (53))) (('b"0")) |}.
 
+Definition undefined_S2Permissions '(tt : unit) : M (S2Permissions) :=
+   (undefined_bool (tt)) >>= fun (w__0 : bool) =>
+   (undefined_bool (tt)) >>= fun (w__1 : bool) =>
+   (undefined_bool (tt)) >>= fun (w__2 : bool) =>
+   (undefined_bool (tt)) >>= fun (w__3 : bool) =>
+   returnM (({| S2Permissions_allow_read := w__0;
+                S2Permissions_allow_write := w__1;
+                S2Permissions_allow_unprivileged_exec := w__2;
+                S2Permissions_allow_privileged_exec := w__3 |})).
+
+Definition extract_s2_perms_leaf (descriptor : mword 64) : S2Permissions :=
+   let s2ap := subrange_vec_dec (descriptor) (7) (6) in
+   let p0_ := subrange_vec_dec (descriptor) (54) (53) in
+   let '((allow_px, allow_ux)) :=
+     (if eq_vec (p0_) (('b"00")) then (true, true)
+      else if eq_vec (p0_) (('b"01")) then (false, true)
+      else if eq_vec (p0_) (('b"10")) then (false, false)
+      else (true, false))
+      : (bool * bool) in
+   {| S2Permissions_allow_read := eq_vec ((access_vec_dec (s2ap) (0))) (('b"1"));
+      S2Permissions_allow_write := eq_vec ((access_vec_dec (s2ap) (1))) (('b"1"));
+      S2Permissions_allow_unprivileged_exec := allow_ux;
+      S2Permissions_allow_privileged_exec := allow_px |}.
+
 Definition leaf_access_flag_set (descriptor : mword 64) : bool :=
    eq_vec ((access_vec_dec (descriptor) (10))) (('b"1")).
 
@@ -1017,6 +1044,17 @@ Definition create_AccessDescriptorTTW (toplevel : bool) (varange : VARange) : M 
    let accdesc : AccessDescriptor := accdesc <|AccessDescriptor_toplevel := toplevel|> in
    let accdesc : AccessDescriptor := accdesc <|AccessDescriptor_varange := varange|> in
    returnM (accdesc).
+
+Definition create_AccessDescriptorS2TTW (accdesc_in : AccessDescriptor) : AccessDescriptor :=
+   let accdesc : AccessDescriptor := base_AccessDescriptor (AccessType_TTW) in
+   let accdesc : AccessDescriptor :=
+     accdesc
+     <|AccessDescriptor_el := accdesc_in.(AccessDescriptor_el)|> in
+   let accdesc : AccessDescriptor :=
+     accdesc
+     <|AccessDescriptor_ss := accdesc_in.(AccessDescriptor_ss)|> in
+   accdesc
+   <|AccessDescriptor_read := true|>.
 
 Definition effective_e2h '(tt : unit) : M (bool) :=
    ((read_reg HCR_EL2)  : M (mword 64)) >>= fun (w__0 : mword 64) =>
@@ -1062,6 +1100,13 @@ Definition stage1_enabled (regime : Regime) (el : mword 2) : M (bool) :=
    end
     : M (bool).
 
+Definition stage2_enabled '(tt : unit) : M (bool) :=
+   (and_boolM
+      (((read_reg HCR_EL2)  : M (mword 64)) >>= fun (w__0 : mword 64) =>
+       returnM (((eq_vec ((access_vec_dec (w__0) (0))) (('b"1")))  : bool)))
+      ((effective_tge (tt)) >>= fun (w__1 : bool) => returnM (((negb (w__1))  : bool))))
+    : M (bool).
+
 Definition get_VARange (va : mword 64) : VARange :=
    if eq_vec ((access_vec_dec (va) (48))) (('b"0")) then VARange_LOWER else VARange_UPPER.
 
@@ -1089,6 +1134,9 @@ Definition va_out_of_range (regime : Regime) (va : mword 64) : M (bool) :=
    end
     : M (bool).
 
+Definition ipa_out_of_range (ipa : mword 56) : bool :=
+   neq_vec ((subrange_vec_dec (ipa) (55) (48))) ((Ox"00")).
+
 Definition get_ttbr (regime : Regime) (varange : VARange) : M (mword 64) :=
    match (regime, varange) with
    | (Regime_EL10, VARange_LOWER) => ((read_reg TTBR0_EL1)  : M (mword 64))  : M (mword 64)
@@ -1105,6 +1153,14 @@ Definition get_translation_base_address (regime : Regime) (varange : VARange) : 
    let baddr := zeros (56) in
    let baddr : mword 56 :=
      update_subrange_vec_dec (baddr) (47) (5) ((subrange_vec_dec (ttbr) (47) (5))) in
+   returnM (baddr).
+
+Definition get_s2_translation_base_address '(tt : unit) : M (mword 56) :=
+   let baddr := zeros (56) in
+   ((read_reg VTTBR_EL2)  : M (mword 64)) >>= fun (w__0 : mword 64) =>
+   let baddr :=
+     (update_subrange_vec_dec (baddr) (47) (12) ((subrange_vec_dec (w__0) (47) (12))))
+      : mword 56 in
    returnM (baddr).
 
 Definition ASID_read (regime : Regime) : M (mword 16) :=
@@ -1131,6 +1187,10 @@ Definition ASID_read (regime : Regime) : M (mword 16) :=
    | _ => (fail ("Unsupported translation regime"))  : M (mword 16)
    end
     : M (mword 16).
+
+Definition VMID_read '(tt : unit) : M (mword 16) :=
+   ((read_reg VTTBR_EL2)  : M (mword 64)) >>= fun (w__0 : mword 64) =>
+   returnM ((slice (w__0) (48) (16))).
 
 Definition is_fault (addrdesc : AddressDescriptor) : bool :=
    match addrdesc.(AddressDescriptor_fault).(FaultRecord_statuscode) with
@@ -1160,6 +1220,17 @@ Definition check_permission (regime : Regime) (perms : Permissions) (accdesc : A
       else true
    end.
 
+Definition check_s2_permission (perms : S2Permissions) (accdesc : AccessDescriptor) : bool :=
+   if generic_eq (accdesc.(AccessDescriptor_acctype)) (AccessType_IFETCH) then
+     let at_el0 := eq_vec (accdesc.(AccessDescriptor_el)) (('b"00")) in
+     if at_el0 then perms.(S2Permissions_allow_unprivileged_exec)
+     else perms.(S2Permissions_allow_privileged_exec)
+   else if andb (accdesc.(AccessDescriptor_read)) ((negb (perms.(S2Permissions_allow_read)))) then
+     false
+   else if andb (accdesc.(AccessDescriptor_write)) ((negb (perms.(S2Permissions_allow_write)))) then
+     false
+   else true.
+
 Definition get_TTEntryAddress (level : Z) (ia : mword 64) (baseaddress : mword 56)
 (*(0 <=? level) && (level <=? 3)*)
 : mword 56 :=
@@ -1179,7 +1250,158 @@ Definition decode_desc_type (descriptor : mword 64) (level : Z) : DescriptorType
      else DescriptorType_Invalid
    else DescriptorType_Invalid.
 
-Definition pgt_walk (regime : Regime) (va : mword 64) (accdesc : AccessDescriptor)
+Definition s2_pgt_walk
+(ipa : mword 56) (va : mword 64) (s2_accdesc : AccessDescriptor) (orig_accdesc : AccessDescriptor)
+: M (AddressDescriptor) :=
+   catch_early_return
+     (let addrdesc := base_AddressDescriptor (orig_accdesc) in
+     let addrdesc : AddressDescriptor := addrdesc <|AddressDescriptor_vaddress := va|> in
+     let addrdesc : AddressDescriptor :=
+       addrdesc
+       <|AddressDescriptor_fault :=
+         addrdesc.(AddressDescriptor_fault)
+         <|FaultRecord_write := orig_accdesc.(AccessDescriptor_write)|>|> in
+     let addrdesc : AddressDescriptor :=
+       addrdesc
+       <|AddressDescriptor_fault :=
+         addrdesc.(AddressDescriptor_fault)
+         <|FaultRecord_access := orig_accdesc|>|> in
+     let addrdesc : AddressDescriptor :=
+       addrdesc
+       <|AddressDescriptor_fault :=
+         addrdesc.(AddressDescriptor_fault)
+         <|FaultRecord_secondstage := true|>|> in
+     let addrdesc : AddressDescriptor :=
+       addrdesc
+       <|AddressDescriptor_fault :=
+         addrdesc.(AddressDescriptor_fault)
+         <|FaultRecord_s2fs1walk :=
+           generic_eq (s2_accdesc.(AccessDescriptor_acctype)) (AccessType_TTW)|>|> in
+     let addrdesc : AddressDescriptor :=
+       addrdesc
+       <|AddressDescriptor_fault :=
+         addrdesc.(AddressDescriptor_fault)
+         <|FaultRecord_ipaddress :=
+           addrdesc.(AddressDescriptor_fault).(FaultRecord_ipaddress)
+           <|FullAddress_address := ipa|>|>|> in
+     (if ipa_out_of_range (ipa) then
+        let addrdesc : AddressDescriptor :=
+          addrdesc
+          <|AddressDescriptor_fault :=
+            addrdesc.(AddressDescriptor_fault)
+            <|FaultRecord_statuscode := Fault_Translation|>|> in
+        let addrdesc : AddressDescriptor :=
+          addrdesc
+          <|AddressDescriptor_fault := addrdesc.(AddressDescriptor_fault) <|FaultRecord_level := 0|>|> in
+        returnR (AddressDescriptor) (addrdesc)
+      else
+        liftR ((get_s2_translation_base_address (tt))) >>= fun baseaddress =>
+        let ipa_64 := zero_extend (ipa) (64) in
+        let descaddress := get_TTEntryAddress (0) (ipa_64) (baseaddress) in
+        (let '(loop_level_lower) := 0 in
+        let '(loop_level_upper) := 3 in
+        (foreach_ZM_up loop_level_lower loop_level_upper 1 (addrdesc, descaddress)
+          (fun level '(addrdesc, descaddress) =>
+            let addrdesc : AddressDescriptor :=
+              addrdesc
+              <|AddressDescriptor_fault :=
+                addrdesc.(AddressDescriptor_fault)
+                <|FaultRecord_level := level|>|> in
+            let walkaccess := create_AccessDescriptorS2TTW (s2_accdesc) in
+            liftR ((read_memory (8) (descaddress) (walkaccess))) >>= fun descriptor =>
+            match decode_desc_type (descriptor) (level) with
+            | DescriptorType_Table =>
+               let next_baseaddress :=
+                 concat_vec ((Ox"00"))
+                   ((concat_vec ((subrange_vec_dec (descriptor) (47) (12))) ((Ox"000")))) in
+               liftR (assert_exp' (Z.ltb (level) (3)) "Table entry at level 3") >>= fun _ =>
+               let descaddress : mword 56 :=
+                 get_TTEntryAddress ((Z.add (level) (1))) (ipa_64) (next_baseaddress) in
+               returnR (AddressDescriptor) ((addrdesc, descaddress))
+            | DescriptorType_Leaf =>
+               (if negb ((leaf_access_flag_set (descriptor))) then
+                  let addrdesc : AddressDescriptor :=
+                    addrdesc
+                    <|AddressDescriptor_fault :=
+                      addrdesc.(AddressDescriptor_fault)
+                      <|FaultRecord_statuscode := Fault_AccessFlag|>|> in
+                  returnR (AddressDescriptor) ((addrdesc, addrdesc))
+                else
+                  (if leaf_dirty_bit_set (descriptor) return MR (AddressDescriptor) (unit) then
+                     liftR ((fail ("Dirty bit set in Stage 2 translation descriptor")))
+                      : MR (AddressDescriptor) (unit)
+                   else returnR (AddressDescriptor) (tt)) >>
+                  let perms := extract_s2_perms_leaf (descriptor) in
+                  let '((w__0, addrdesc)) :=
+                    (if negb ((check_s2_permission (perms) (s2_accdesc))) then
+                       let addrdesc : AddressDescriptor :=
+                         addrdesc
+                         <|AddressDescriptor_fault :=
+                           addrdesc.(AddressDescriptor_fault)
+                           <|FaultRecord_statuscode := Fault_Permission|>|> in
+                       let addrdesc : AddressDescriptor :=
+                         if andb
+                              ((generic_eq (s2_accdesc.(AccessDescriptor_acctype)) (AccessType_GPR)))
+                              ((andb (s2_accdesc.(AccessDescriptor_read))
+                                  ((negb (perms.(S2Permissions_allow_read)))))) then
+                           addrdesc
+                           <|AddressDescriptor_fault :=
+                             addrdesc.(AddressDescriptor_fault)
+                             <|FaultRecord_write := false|>|>
+                         else addrdesc in
+                       (addrdesc, addrdesc)
+                     else
+                       let offset := Z.add (12) ((Z.mul ((Z.sub (3) (level))) (9))) in
+                       let out_pa :=
+                         concat_vec ((Ox"00"))
+                           ((concat_vec ((subrange_vec_dec (descriptor) (47) (offset)))
+                               ((subrange_vec_dec (ipa) ((Z.sub (offset) (1))) (0))))) in
+                       let addrdesc : AddressDescriptor :=
+                         addrdesc
+                         <|AddressDescriptor_fault := base_FaultRecord (orig_accdesc)|> in
+                       let addrdesc : AddressDescriptor :=
+                         addrdesc
+                         <|AddressDescriptor_paddress :=
+                           addrdesc.(AddressDescriptor_paddress)
+                           <|FullAddress_address := autocast (T := mword)  out_pa|>|> in
+                       let addrdesc : AddressDescriptor :=
+                         addrdesc
+                         <|AddressDescriptor_tlbcontext :=
+                           addrdesc.(AddressDescriptor_tlbcontext)
+                           <|TLBContext_includes_s2_name := true|>|> in
+                       let addrdesc : AddressDescriptor :=
+                         addrdesc
+                         <|AddressDescriptor_tlbcontext :=
+                           addrdesc.(AddressDescriptor_tlbcontext)
+                           <|TLBContext_ia := ipa_64|>|> in
+                       let addrdesc : AddressDescriptor :=
+                         addrdesc
+                         <|AddressDescriptor_tlbcontext :=
+                           addrdesc.(AddressDescriptor_tlbcontext)
+                           <|TLBContext_level := level|>|> in
+                       (addrdesc, addrdesc))
+                     : (AddressDescriptor * AddressDescriptor) in
+                  returnR (AddressDescriptor) ((w__0, addrdesc))) >>= fun '((w__1, addrdesc)
+               : (AddressDescriptor * AddressDescriptor)) =>
+               (early_return (w__1  : AddressDescriptor) : MR AddressDescriptor unit) >>
+               returnR (AddressDescriptor) ((addrdesc, descaddress))
+            | DescriptorType_Invalid =>
+               let addrdesc : AddressDescriptor :=
+                 addrdesc
+                 <|AddressDescriptor_fault :=
+                   addrdesc.(AddressDescriptor_fault)
+                   <|FaultRecord_statuscode := Fault_Translation|>|> in
+               (early_return (addrdesc  : AddressDescriptor) : MR AddressDescriptor unit) >>
+               returnR (AddressDescriptor) ((addrdesc, descaddress))
+            end
+             : MR (AddressDescriptor) ((AddressDescriptor * mword 56))))) >>= fun '((addrdesc, descaddress)
+        : (AddressDescriptor * mword 56)) =>
+        liftR (exit tt)
+         : MR (AddressDescriptor) (AddressDescriptor))
+      : MR (AddressDescriptor) (AddressDescriptor)).
+
+Definition pgt_walk
+(regime : Regime) (va : mword 64) (accdesc : AccessDescriptor) (s2_enabled : bool)
 : M (AddressDescriptor) :=
    catch_early_return
      (liftR ((regime_varange (regime) (va))) >>= fun varange =>
@@ -1207,7 +1429,16 @@ Definition pgt_walk (regime : Regime) (va : mword 64) (accdesc : AccessDescripto
              addrdesc.(AddressDescriptor_fault)
              <|FaultRecord_level := level|>|> in
          liftR ((create_AccessDescriptorTTW ((Z.eqb (level) (0))) (varange))) >>= fun walkaccess =>
-         liftR ((read_memory (8) (descaddress) (walkaccess))) >>= fun descriptor =>
+         (if s2_enabled return MR (AddressDescriptor) (mword 56) then
+            liftR ((s2_pgt_walk (descaddress) (va) (walkaccess) (accdesc))) >>= fun s2_walkdesc =>
+            (if is_fault (s2_walkdesc) return MR (AddressDescriptor) (mword 56) then
+               (early_return (s2_walkdesc  : AddressDescriptor) : MR AddressDescriptor (mword 56))
+                : MR (AddressDescriptor) (mword 56)
+             else
+               returnR (AddressDescriptor) (s2_walkdesc.(AddressDescriptor_paddress).(FullAddress_address)))
+             : MR (AddressDescriptor) (mword 56)
+          else returnR (AddressDescriptor) (descaddress)) >>= fun (desc_pa : bits 56) =>
+         liftR ((read_memory (8) (desc_pa) (walkaccess))) >>= fun descriptor =>
          match decode_desc_type (descriptor) (level) with
          | DescriptorType_Table =>
             let perms := extract_perms_table (descriptor) in
@@ -1244,7 +1475,7 @@ Definition pgt_walk (regime : Regime) (va : mword 64) (accdesc : AccessDescripto
                    : MR (AddressDescriptor) (unit)
                 else returnR (AddressDescriptor) (tt)) >>
                let perms := extract_perms_leaf (descriptor) in
-               let '((w__0, addrdesc)) :=
+               let '((w__2, addrdesc)) :=
                  (if negb ((check_permission (regime) (perms) (accdesc))) then
                     let addrdesc : AddressDescriptor :=
                       addrdesc
@@ -1289,9 +1520,9 @@ Definition pgt_walk (regime : Regime) (va : mword 64) (accdesc : AccessDescripto
                           end|>|> in
                     (addrdesc, addrdesc))
                   : (AddressDescriptor * AddressDescriptor) in
-               returnR (AddressDescriptor) ((w__0, addrdesc))) >>= fun '((w__1, addrdesc)
+               returnR (AddressDescriptor) ((w__2, addrdesc))) >>= fun '((w__3, addrdesc)
             : (AddressDescriptor * AddressDescriptor)) =>
-            (early_return (w__1  : AddressDescriptor) : MR AddressDescriptor unit) >>
+            (early_return (w__3  : AddressDescriptor) : MR AddressDescriptor unit) >>
             returnR (AddressDescriptor) ((addrdesc, descaddress))
          | DescriptorType_Invalid =>
             let addrdesc : AddressDescriptor :=
@@ -1342,14 +1573,16 @@ Definition handle_fault (addrdesc : AddressDescriptor) : M (unit) :=
    let vaddress := addrdesc.(AddressDescriptor_vaddress) in
    let source_el := fault.(FaultRecord_access).(AccessDescriptor_el) in
    let regime := addrdesc.(AddressDescriptor_tlbcontext).(TLBContext_regime) in
-   (or_boolM (returnM (((generic_eq (regime) (Regime_EL2))  : bool)))
-      ((or_boolM (returnM (((generic_eq (regime) (Regime_EL20))  : bool)))
-          ((and_boolM (returnM (((eq_vec (source_el) (('b"00")))  : bool)))
-              ((effective_tge (tt))
+   (or_boolM (returnM ((fault.(FaultRecord_secondstage)  : bool)))
+      ((or_boolM (returnM (((generic_eq (regime) (Regime_EL2))  : bool)))
+          ((or_boolM (returnM (((generic_eq (regime) (Regime_EL20))  : bool)))
+              ((and_boolM (returnM (((eq_vec (source_el) (('b"00")))  : bool)))
+                  ((effective_tge (tt))
+                   : M (bool)))
                : M (bool)))
            : M (bool)))
-       : M (bool))) >>= fun (w__3 : bool) =>
-   let target_el : bits 2 := if w__3 then ('b"10") else ('b"01") in
+       : M (bool))) >>= fun (w__4 : bool) =>
+   let target_el : bits 2 := if w__4 then ('b"10") else ('b"01") in
    let ec := ('b"000000") in
    let il := ('b"1") in
    (if generic_eq (fault.(FaultRecord_access).(AccessDescriptor_acctype)) (AccessType_IFETCH) then
@@ -1373,20 +1606,30 @@ Definition handle_fault (addrdesc : AddressDescriptor) : M (unit) :=
      else if generic_eq (fault.(FaultRecord_statuscode)) (Fault_Permission) then
        concat_vec (('b"0011")) (level_bit)
      else ('b"000000") in
+   let s1ptw := if fault.(FaultRecord_s2fs1walk) then ('b"1") else ('b"0") in
    let wnr := if fault.(FaultRecord_write) then ('b"1") else ('b"0") in
-   let iss := zero_extend ((concat_vec (wnr) (dfsc))) (25) in
+   let iss := zero_extend ((concat_vec (s1ptw) ((concat_vec (wnr) (dfsc))))) (25) in
    let esr := zero_extend ((concat_vec ((concat_vec (ec) (il))) (iss))) (64) in
    (if eq_vec (target_el) (('b"10")) return M (unit) then
       write_reg ESR_EL2 esr >>
       write_reg FAR_EL2 vaddress >>
-      ((read_reg _PC)  : M (mword 64)) >>= fun (w__8 : mword 64) =>
-      write_reg ELR_EL2 w__8
+      (if fault.(FaultRecord_secondstage) return M (unit) then
+         write_reg
+           HPFAR_EL2
+           (zero_extend
+              ((concat_vec
+                  ((subrange_vec_dec (fault.(FaultRecord_ipaddress).(FullAddress_address)) (55) (12)))
+                  ((Ox"0")))) (64))
+          : M (unit)
+       else returnM (tt)) >>
+      ((read_reg _PC)  : M (mword 64)) >>= fun (w__9 : mword 64) =>
+      write_reg ELR_EL2 w__9
        : M (unit)
     else
       write_reg ESR_EL1 esr >>
       write_reg FAR_EL1 vaddress >>
-      ((read_reg _PC)  : M (mword 64)) >>= fun (w__9 : mword 64) =>
-      write_reg ELR_EL1 w__9
+      ((read_reg _PC)  : M (mword 64)) >>= fun (w__10 : mword 64) =>
+      write_reg ELR_EL1 w__10
        : M (unit)) >>
    (take_exception (target_el) ((Some (fault))))
     : M (unit).
@@ -1394,25 +1637,81 @@ Definition handle_fault (addrdesc : AddressDescriptor) : M (unit) :=
 Definition translate_address (va : mword 64) (access_size : Z) (accdesc : AccessDescriptor)
 : M (option (mword 56)) :=
    (translation_regime (accdesc.(AccessDescriptor_el))) >>= fun regime =>
-   (stage1_enabled (regime) (accdesc.(AccessDescriptor_el))) >>= fun (w__0 : bool) =>
-   (if negb (w__0) then returnM ((Some ((vector_truncate (va) (addr_size')))))
+   (stage1_enabled (regime) (accdesc.(AccessDescriptor_el))) >>= fun s1_enabled =>
+   (and_boolM (returnM (((generic_eq (regime) (Regime_EL10))  : bool)))
+      ((stage2_enabled (tt))
+       : M (bool))) >>= fun s2_enabled =>
+   (if andb ((negb (s1_enabled))) ((negb (s2_enabled))) then
+      returnM ((Some ((vector_truncate (va) (addr_size')))))
     else
-      (regime_varange (regime) (va)) >>= fun varange =>
-      (get_ttbr (regime) (varange)) >>= fun (w__1 : mword 64) =>
-      let cnp := slice (w__1) (0) (1) in
-      (ASID_read (regime)) >>= fun asid =>
+      (if s1_enabled return M (mword 1) then
+         (regime_varange (regime) (va)) >>= fun varange =>
+         (get_ttbr (regime) (varange)) >>= fun (w__1 : mword 64) => returnM ((slice (w__1) (0) (1)))
+       else
+         ((read_reg VTTBR_EL2)  : M (mword 64)) >>= fun (w__2 : mword 64) =>
+         returnM ((slice (w__2) (0) (1)))) >>= fun cnp =>
+      (if s1_enabled return M (mword 16) then (ASID_read (regime))  : M (mword 16)
+       else returnM ((Ox"0000"))) >>= fun asid =>
+      (if s2_enabled return M (mword 16) then (VMID_read (tt))  : M (mword 16)
+       else returnM ((Ox"0000"))) >>= fun vmid =>
       let tsi : TranslationStartInfo :=
         {| TranslationStartInfo_ss := SS_NonSecure;
            TranslationStartInfo_regime := regime;
-           TranslationStartInfo_vmid := (Ox"0000");
+           TranslationStartInfo_vmid := vmid;
            TranslationStartInfo_asid := asid;
            TranslationStartInfo_va := va;
            TranslationStartInfo_cnp := cnp;
            TranslationStartInfo_accdesc := accdesc;
            TranslationStartInfo_size := access_size |} in
       (sail_translation_start (tsi)) >>
-      (va_out_of_range (regime) (va)) >>= fun (w__2 : bool) =>
-      (if w__2 then
+      (if s1_enabled return M (AddressDescriptor) then
+         (va_out_of_range (regime) (va)) >>= fun (w__5 : bool) =>
+         (if w__5 then
+            let ad := base_AddressDescriptor (accdesc) in
+            let ad : AddressDescriptor := ad <|AddressDescriptor_vaddress := va|> in
+            let ad : AddressDescriptor :=
+              ad
+              <|AddressDescriptor_fault :=
+                ad.(AddressDescriptor_fault)
+                <|FaultRecord_statuscode := Fault_Translation|>|> in
+            let ad : AddressDescriptor :=
+              ad
+              <|AddressDescriptor_fault :=
+                ad.(AddressDescriptor_fault)
+                <|FaultRecord_write := accdesc.(AccessDescriptor_write)|>|> in
+            let ad : AddressDescriptor :=
+              ad
+              <|AddressDescriptor_fault :=
+                ad.(AddressDescriptor_fault)
+                <|FaultRecord_access := accdesc|>|> in
+            returnM (ad)
+          else
+            (pgt_walk (regime) (va) (accdesc) (s2_enabled)) >>= fun s1_addrdesc =>
+            (if orb ((is_fault (s1_addrdesc))) ((negb (s2_enabled))) then returnM (s1_addrdesc)
+             else
+               (s2_pgt_walk (s1_addrdesc.(AddressDescriptor_paddress).(FullAddress_address)) (va)
+                  (accdesc) (accdesc)) >>= fun s2_addrdesc =>
+               let s2_addrdesc : AddressDescriptor :=
+                 if negb ((is_fault (s2_addrdesc))) then
+                   let s2_addrdesc : AddressDescriptor :=
+                     s2_addrdesc
+                     <|AddressDescriptor_tlbcontext :=
+                       s2_addrdesc.(AddressDescriptor_tlbcontext)
+                       <|TLBContext_includes_s1_name := true|>|> in
+                   let s2_addrdesc : AddressDescriptor :=
+                     s2_addrdesc
+                     <|AddressDescriptor_tlbcontext :=
+                       s2_addrdesc.(AddressDescriptor_tlbcontext)
+                       <|TLBContext_ia := va|>|> in
+                   s2_addrdesc
+                   <|AddressDescriptor_tlbcontext :=
+                     s2_addrdesc.(AddressDescriptor_tlbcontext)
+                     <|TLBContext_nG := s1_addrdesc.(AddressDescriptor_tlbcontext).(TLBContext_nG)|>|>
+                 else s2_addrdesc in
+               returnM (s2_addrdesc))
+             : M (AddressDescriptor))
+          : M (AddressDescriptor)
+       else if neq_vec ((subrange_vec_dec (va) (63) (48))) ((Ox"0000")) then
          let ad := base_AddressDescriptor (accdesc) in
          let ad : AddressDescriptor := ad <|AddressDescriptor_vaddress := va|> in
          let ad : AddressDescriptor :=
@@ -1430,13 +1729,40 @@ Definition translate_address (va : mword 64) (access_size : Z) (accdesc : Access
            <|AddressDescriptor_fault :=
              ad.(AddressDescriptor_fault)
              <|FaultRecord_access := accdesc|>|> in
+         let ad : AddressDescriptor :=
+           ad
+           <|AddressDescriptor_fault :=
+             ad.(AddressDescriptor_fault)
+             <|FaultRecord_secondstage := true|>|> in
+         let ad : AddressDescriptor :=
+           ad
+           <|AddressDescriptor_fault :=
+             ad.(AddressDescriptor_fault)
+             <|FaultRecord_s2fs1walk := false|>|> in
+         let ad : AddressDescriptor :=
+           ad
+           <|AddressDescriptor_fault :=
+             ad.(AddressDescriptor_fault)
+             <|FaultRecord_ipaddress :=
+               ad.(AddressDescriptor_fault).(FaultRecord_ipaddress)
+               <|FullAddress_address := vector_truncate (va) (56)|>|>|> in
+         let ad : AddressDescriptor :=
+           ad
+           <|AddressDescriptor_fault := ad.(AddressDescriptor_fault) <|FaultRecord_level := 0|>|> in
          returnM (ad)
-       else (pgt_walk (regime) (va) (accdesc))  : M (AddressDescriptor)) >>= fun addrdesc =>
+       else
+         (s2_pgt_walk ((vector_truncate (va) (56))) (va) (accdesc) (accdesc))
+          : M (AddressDescriptor)) >>= fun addrdesc =>
       let addrdesc : AddressDescriptor :=
         addrdesc
         <|AddressDescriptor_tlbcontext :=
           addrdesc.(AddressDescriptor_tlbcontext)
           <|TLBContext_regime := regime|>|> in
+      let addrdesc : AddressDescriptor :=
+        addrdesc
+        <|AddressDescriptor_tlbcontext :=
+          addrdesc.(AddressDescriptor_tlbcontext)
+          <|TLBContext_vmid := vmid|>|> in
       let addrdesc : AddressDescriptor :=
         addrdesc
         <|AddressDescriptor_tlbcontext :=
@@ -1883,6 +2209,30 @@ Definition decodeTLBI (op1 : mword 3) (CRn : mword 4) (CRm : mword 4) (op2 : mwo
                      ((eq_vec (p1_) (('b"1000")))))) ((eq_vec (p0_) (('b"100")))) then
          returnM ((TLBIOp_ALL, Shareability_ISH, TLBILevel_Any, TLBITarget_ALLE1))
        else if andb
+                 ((andb ((andb ((eq_vec (p3_) (('b"110")))) ((eq_vec (p2_) (('b"0111"))))))
+                     ((eq_vec (p1_) (('b"1000")))))) ((eq_vec (p0_) (('b"100")))) then
+         returnM ((TLBIOp_VMALLS12, Shareability_NSH, TLBILevel_Any, TLBITarget_ALLE1))
+       else if andb
+                 ((andb ((andb ((eq_vec (p3_) (('b"110")))) ((eq_vec (p2_) (('b"0011"))))))
+                     ((eq_vec (p1_) (('b"1000")))))) ((eq_vec (p0_) (('b"100")))) then
+         returnM ((TLBIOp_VMALLS12, Shareability_ISH, TLBILevel_Any, TLBITarget_ALLE1))
+       else if andb
+                 ((andb ((andb ((eq_vec (p3_) (('b"001")))) ((eq_vec (p2_) (('b"0100"))))))
+                     ((eq_vec (p1_) (('b"1000")))))) ((eq_vec (p0_) (('b"100")))) then
+         returnM ((TLBIOp_IPAS2, Shareability_NSH, TLBILevel_Any, TLBITarget_ALLE1))
+       else if andb
+                 ((andb ((andb ((eq_vec (p3_) (('b"001")))) ((eq_vec (p2_) (('b"0000"))))))
+                     ((eq_vec (p1_) (('b"1000")))))) ((eq_vec (p0_) (('b"100")))) then
+         returnM ((TLBIOp_IPAS2, Shareability_ISH, TLBILevel_Any, TLBITarget_ALLE1))
+       else if andb
+                 ((andb ((andb ((eq_vec (p3_) (('b"101")))) ((eq_vec (p2_) (('b"0100"))))))
+                     ((eq_vec (p1_) (('b"1000")))))) ((eq_vec (p0_) (('b"100")))) then
+         returnM ((TLBIOp_IPAS2, Shareability_NSH, TLBILevel_Last, TLBITarget_ALLE1))
+       else if andb
+                 ((andb ((andb ((eq_vec (p3_) (('b"101")))) ((eq_vec (p2_) (('b"0000"))))))
+                     ((eq_vec (p1_) (('b"1000")))))) ((eq_vec (p0_) (('b"100")))) then
+         returnM ((TLBIOp_IPAS2, Shareability_ISH, TLBILevel_Last, TLBITarget_ALLE1))
+       else if andb
                  ((andb ((andb ((eq_vec (p3_) (('b"000")))) ((eq_vec (p2_) (('b"0111"))))))
                      ((eq_vec (p1_) (('b"1000")))))) ((eq_vec (p0_) (('b"100")))) then
          returnM ((TLBIOp_ALL, Shareability_NSH, TLBILevel_Any, TLBITarget_E2))
@@ -1965,6 +2315,9 @@ Definition decodeTLBI (op1 : mword 3) (CRn : mword 4) (CRm : mword 4) (op2 : mwo
 Definition decodeASID (v : mword 64) : mword 16 := subrange_vec_dec (v) (63) (48).
 
 Definition decodeVA (v : mword 64) : mword 64 :=
+   zero_extend ((concat_vec ((subrange_vec_dec (v) (43) (0))) ((Ox"000")))) (64).
+
+Definition decodeIPA (v : mword 64) : mword 64 :=
    zero_extend ((concat_vec ((subrange_vec_dec (v) (43) (0))) ((Ox"000")))) (64).
 
 Definition decodeSystemRegisterMove
@@ -2083,6 +2436,14 @@ Definition read_sys_reg (sys_reg_id : mword 16) : M (mword 64) :=
       (check_sys_reg_el (('b"10"))) >>
       (sail_sys_reg_read (sys_reg_id) (TCR_EL2_ref))
        : M (mword 64)
+    else if eq_vec (v__0) (((Ox"E108")  : mword 16)) return M (mword 64) then
+      (check_sys_reg_el (('b"10"))) >>
+      (sail_sys_reg_read (sys_reg_id) (VTTBR_EL2_ref))
+       : M (mword 64)
+    else if eq_vec (v__0) (((Ox"E10A")  : mword 16)) return M (mword 64) then
+      (check_sys_reg_el (('b"10"))) >>
+      (sail_sys_reg_read (sys_reg_id) (VTCR_EL2_ref))
+       : M (mword 64)
     else if eq_vec (v__0) (((Ox"E200")  : mword 16)) return M (mword 64) then
       (check_sys_reg_el (('b"10"))) >>
       (sail_sys_reg_read (sys_reg_id) (SPSR_EL2_ref))
@@ -2099,6 +2460,10 @@ Definition read_sys_reg (sys_reg_id : mword 16) : M (mword 64) :=
       (check_sys_reg_el (('b"10"))) >>
       (sail_sys_reg_read (sys_reg_id) (FAR_EL2_ref))
        : M (mword 64)
+    else if eq_vec (v__0) (((Ox"E304")  : mword 16)) return M (mword 64) then
+      (check_sys_reg_el (('b"10"))) >>
+      (sail_sys_reg_read (sys_reg_id) (HPFAR_EL2_ref))
+       : M (mword 64)
     else if eq_vec (v__0) (((Ox"E600")  : mword 16)) return M (mword 64) then
       (check_sys_reg_el (('b"10"))) >>
       (sail_sys_reg_read (sys_reg_id) (VBAR_EL2_ref))
@@ -2107,102 +2472,114 @@ Definition read_sys_reg (sys_reg_id : mword 16) : M (mword 64) :=
     : M (mword 64).
 
 Definition write_sys_reg (sys_reg_id : mword 16) (value : mword 64) : M (unit) :=
-   let v__168 := sys_reg_id in
-   (if eq_vec (v__168) (((Ox"C038")  : mword 16)) return M (unit) then
+   let v__186 := sys_reg_id in
+   (if eq_vec (v__186) (((Ox"C038")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >> (fail ("ID_AA64MMFR0_EL1 is not writable"))  : M (unit)
-    else if eq_vec (v__168) (((Ox"C039")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C039")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >> (fail ("ID_AA64MMFR1_EL1 is not writable"))  : M (unit)
-    else if eq_vec (v__168) (((Ox"C03A")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C03A")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >> (fail ("ID_AA64MMFR2_EL1 is not writable"))  : M (unit)
-    else if eq_vec (v__168) (((Ox"C03B")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C03B")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >> (fail ("ID_AA64MMFR3_EL1 is not writable"))  : M (unit)
-    else if eq_vec (v__168) (((Ox"C03C")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C03C")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >> (fail ("ID_AA64MMFR4_EL1 is not writable"))  : M (unit)
-    else if eq_vec (v__168) (((Ox"C080")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C080")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >>
       (sail_sys_reg_write (sys_reg_id) (SCTLR_EL1_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"C100")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C100")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >>
       (sail_sys_reg_write (sys_reg_id) (TTBR0_EL1_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"C101")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C101")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >>
       (sail_sys_reg_write (sys_reg_id) (TTBR1_EL1_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"C102")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C102")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >>
       (sail_sys_reg_write (sys_reg_id) (TCR_EL1_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"C200")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C200")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >>
       (sail_sys_reg_write (sys_reg_id) (SPSR_EL1_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"C201")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C201")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >>
       (sail_sys_reg_write (sys_reg_id) (ELR_EL1_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"C212")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C212")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >> (fail ("CurrentEL is not writable"))  : M (unit)
-    else if eq_vec (v__168) (((Ox"C290")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C290")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >>
       (sail_sys_reg_write (sys_reg_id) (ESR_EL1_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"C300")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C300")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >>
       (sail_sys_reg_write (sys_reg_id) (FAR_EL1_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"C3A0")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C3A0")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >>
       (sail_sys_reg_write (sys_reg_id) (PAR_EL1_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"C600")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"C600")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"01"))) >>
       (sail_sys_reg_write (sys_reg_id) (VBAR_EL1_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"DA10")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"DA10")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"00"))) >>
       write_reg NZCV (subrange_vec_dec (value) (31) (28))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"DA11")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"DA11")  : mword 16)) return M (unit) then
       (check_daif_access (tt)) >> write_reg DAIF (subrange_vec_dec (value) (9) (6))  : M (unit)
-    else if eq_vec (v__168) (((Ox"E080")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"E080")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"10"))) >>
       (sail_sys_reg_write (sys_reg_id) (SCTLR_EL2_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"E088")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"E088")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"10"))) >>
       (sail_sys_reg_write (sys_reg_id) (HCR_EL2_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"E100")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"E100")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"10"))) >>
       (sail_sys_reg_write (sys_reg_id) (TTBR0_EL2_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"E101")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"E101")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"10"))) >>
       (sail_sys_reg_write (sys_reg_id) (TTBR1_EL2_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"E102")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"E102")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"10"))) >>
       (sail_sys_reg_write (sys_reg_id) (TCR_EL2_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"E200")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"E108")  : mword 16)) return M (unit) then
+      (check_sys_reg_el (('b"10"))) >>
+      (sail_sys_reg_write (sys_reg_id) (VTTBR_EL2_ref) (value))
+       : M (unit)
+    else if eq_vec (v__186) (((Ox"E10A")  : mword 16)) return M (unit) then
+      (check_sys_reg_el (('b"10"))) >>
+      (sail_sys_reg_write (sys_reg_id) (VTCR_EL2_ref) (value))
+       : M (unit)
+    else if eq_vec (v__186) (((Ox"E200")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"10"))) >>
       (sail_sys_reg_write (sys_reg_id) (SPSR_EL2_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"E201")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"E201")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"10"))) >>
       (sail_sys_reg_write (sys_reg_id) (ELR_EL2_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"E290")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"E290")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"10"))) >>
       (sail_sys_reg_write (sys_reg_id) (ESR_EL2_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"E300")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"E300")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"10"))) >>
       (sail_sys_reg_write (sys_reg_id) (FAR_EL2_ref) (value))
        : M (unit)
-    else if eq_vec (v__168) (((Ox"E600")  : mword 16)) return M (unit) then
+    else if eq_vec (v__186) (((Ox"E304")  : mword 16)) return M (unit) then
+      (check_sys_reg_el (('b"10"))) >>
+      (sail_sys_reg_write (sys_reg_id) (HPFAR_EL2_ref) (value))
+       : M (unit)
+    else if eq_vec (v__186) (((Ox"E600")  : mword 16)) return M (unit) then
       (check_sys_reg_el (('b"10"))) >>
       (sail_sys_reg_write (sys_reg_id) (VBAR_EL2_ref) (value))
        : M (unit)
@@ -2247,27 +2624,42 @@ Definition execute_TLBInvalidation
         let w__8 : Regime := if w__7 then Regime_EL20 else Regime_EL2 in
         returnR (unit) (w__8)
      end >>= fun (regime : Regime) =>
+     (and_boolM (returnR (unit) (((generic_eq (regime) (Regime_EL10))  : bool)))
+        (liftR ((stage2_enabled (tt)))
+         : MR (unit) (bool))) >>= fun (w__10 : bool) =>
+     (if w__10 return MR (unit) (option (mword 16)) then
+        liftR ((VMID_read (tt))) >>= fun (w__11 : mword 16) => returnR (unit) ((Some (w__11)))
+      else returnR (unit) (None)) >>= fun (s1_vmid : option (bits 16)) =>
      match op with
-     | TLBIOp_ALL => returnR (unit) ((None, None))
-     | TLBIOp_VMALL => returnR (unit) ((None, None))
+     | TLBIOp_ALL => returnR (unit) ((None, None, None))
+     | TLBIOp_VMALL => returnR (unit) ((None, None, s1_vmid))
+     | TLBIOp_VMALLS12 =>
+        liftR ((VMID_read (tt))) >>= fun (w__12 : mword 16) =>
+        returnR (unit) ((None, None, Some (w__12)))
+     | TLBIOp_IPAS2 =>
+        liftR ((rX (t))) >>= fun (w__13 : mword 64) =>
+        liftR ((VMID_read (tt))) >>= fun (w__14 : mword 16) =>
+        returnR (unit) ((Some ((decodeIPA (w__13))), None, Some (w__14)))
      | TLBIOp_VA =>
         liftR ((rX (t))) >>= fun v =>
         let asid_opt : option (bits 16) :=
           if generic_eq (regime) (Regime_EL2) then None
           else Some ((decodeASID (v))) in
-        returnR (unit) ((Some ((decodeVA (v))), asid_opt))
+        returnR (unit) ((Some ((decodeVA (v))), asid_opt, s1_vmid))
      | TLBIOp_ASID =>
-        liftR ((rX (t))) >>= fun (w__9 : mword 64) =>
-        returnR (unit) ((None, Some ((decodeASID (w__9)))))
+        liftR ((rX (t))) >>= fun (w__15 : mword 64) =>
+        returnR (unit) ((None, Some ((decodeASID (w__15))), s1_vmid))
      | TLBIOp_VAA =>
-        liftR ((rX (t))) >>= fun (w__10 : mword 64) =>
-        returnR (unit) ((Some ((decodeVA (w__10))), None))
+        liftR ((rX (t))) >>= fun (w__16 : mword 64) =>
+        returnR (unit) ((Some ((decodeVA (w__16))), None, s1_vmid))
      | _ =>
-        (early_return (tt  : unit) : MR unit (option (mword 64) * option (mword 16)))
-         : MR (unit) ((option (mword 64) * option (mword 16)))
-     end >>= fun '((va, asid)
-     : (option (bits 64) * option (bits 16))) =>
-     liftR ((reportTLBI (op) (shareability) (level) (regime) (va) (asid)))
+        (early_return (tt
+         : unit) :
+          MR unit (option (mword 64) * option (mword 16) * option (mword 16)))
+         : MR (unit) ((option (mword 64) * option (mword 16) * option (mword 16)))
+     end >>= fun '((addr, asid, vmid)
+     : (option (bits 64) * option (bits 16) * option (bits 16))) =>
+     liftR ((reportTLBI (op) (shareability) (level) (regime) (addr) (asid) (vmid)))
       : MR (unit) (unit)).
 
 Definition execute_SystemRegisterMove (is_read : bool) (sys_reg_id : mword 16) (t : Z)
@@ -2559,8 +2951,8 @@ Definition execute_BitfieldMove
 
 Definition execute_AtomicRMW
 (size : Z) (s : Z) (t : Z) (n : Z) (op : MemAtomicOp) (acq : bool) (rel : bool)
-(*(0 <=? ex34072_) && (ex34072_ <=? 3)*) (*(0 <=? s) && (s <=? 31)*) (*(0 <=? t) && (t <=? 31)*)
-(*(0 <=? n) && (n <=? 31)*) (*size =? ex34072_*)
+(*(0 <=? ex36747_) && (ex36747_ <=? 3)*) (*(0 <=? s) && (s <=? 31)*) (*(0 <=? t) && (t <=? 31)*)
+(*(0 <=? n) && (n <=? 31)*) (*size =? ex36747_*)
 : M (unit) :=
    catch_early_return
      (liftR ((create_RMWAccessDescriptor (op) (acq) (rel))) >>= fun accdesc =>
@@ -2666,77 +3058,77 @@ Definition execute (merge_var : ast) : M (unit) :=
    end
     : M (unit).
 
-Definition decode (v__336 : mword 32) : M (ast) :=
-   (if andb ((eq_vec ((subrange_vec_dec (v__336) (29) (24))) ((('b"111000")  : mword 6))))
-         ((andb ((eq_vec ((subrange_vec_dec (v__336) (21) (21))) ((('b"1")  : mword 1))))
-             ((eq_vec ((subrange_vec_dec (v__336) (11) (10))) ((('b"10")  : mword 2))))))
+Definition decode (v__372 : mword 32) : M (ast) :=
+   (if andb ((eq_vec ((subrange_vec_dec (v__372) (29) (24))) ((('b"111000")  : mword 6))))
+         ((andb ((eq_vec ((subrange_vec_dec (v__372) (21) (21))) ((('b"1")  : mword 1))))
+             ((eq_vec ((subrange_vec_dec (v__372) (11) (10))) ((('b"10")  : mword 2))))))
       return
       M (ast) then
-      let S' := access_vec_dec (v__336) (12) in
-      let size : bits 2 := subrange_vec_dec (v__336) (31) (30) in
-      let size : bits 2 := subrange_vec_dec (v__336) (31) (30) in
-      let option_v : bits 3 := subrange_vec_dec (v__336) (15) (13) in
-      let opc : bits 2 := subrange_vec_dec (v__336) (23) (22) in
-      let Rt : bits 5 := subrange_vec_dec (v__336) (4) (0) in
-      let Rn : bits 5 := subrange_vec_dec (v__336) (9) (5) in
-      let Rm : bits 5 := subrange_vec_dec (v__336) (20) (16) in
+      let S' := access_vec_dec (v__372) (12) in
+      let size : bits 2 := subrange_vec_dec (v__372) (31) (30) in
+      let size : bits 2 := subrange_vec_dec (v__372) (31) (30) in
+      let option_v : bits 3 := subrange_vec_dec (v__372) (15) (13) in
+      let opc : bits 2 := subrange_vec_dec (v__372) (23) (22) in
+      let Rt : bits 5 := subrange_vec_dec (v__372) (4) (0) in
+      let Rn : bits 5 := subrange_vec_dec (v__372) (9) (5) in
+      let Rm : bits 5 := subrange_vec_dec (v__372) (20) (16) in
       (decodeLoadStoreRegister (size) (opc) (Rm) (option_v) (S') (Rn) (Rt))
        : M (ast)
-    else if eq_vec ((subrange_vec_dec (v__336) (29) (24))) ((('b"111001")  : mword 6))
+    else if eq_vec ((subrange_vec_dec (v__372) (29) (24))) ((('b"111001")  : mword 6))
       return
       M (ast) then
-      let size : bits 2 := subrange_vec_dec (v__336) (31) (30) in
-      let size : bits 2 := subrange_vec_dec (v__336) (31) (30) in
-      let opc : bits 2 := subrange_vec_dec (v__336) (23) (22) in
-      let imm12 : bits 12 := subrange_vec_dec (v__336) (21) (10) in
-      let Rt : bits 5 := subrange_vec_dec (v__336) (4) (0) in
-      let Rn : bits 5 := subrange_vec_dec (v__336) (9) (5) in
+      let size : bits 2 := subrange_vec_dec (v__372) (31) (30) in
+      let size : bits 2 := subrange_vec_dec (v__372) (31) (30) in
+      let opc : bits 2 := subrange_vec_dec (v__372) (23) (22) in
+      let imm12 : bits 12 := subrange_vec_dec (v__372) (21) (10) in
+      let Rt : bits 5 := subrange_vec_dec (v__372) (4) (0) in
+      let Rn : bits 5 := subrange_vec_dec (v__372) (9) (5) in
       (decodeLoadStoreImmediate (size) (opc) (imm12) (Rn) (Rt))
        : M (ast)
-    else if andb ((eq_vec ((subrange_vec_dec (v__336) (29) (23))) ((('b"0010001")  : mword 7))))
-              ((eq_vec ((subrange_vec_dec (v__336) (21) (10))) (((Ox"7FF")  : mword 12)))) then
-      let L := access_vec_dec (v__336) (22) in
-      let size : bits 2 := subrange_vec_dec (v__336) (31) (30) in
-      let size : bits 2 := subrange_vec_dec (v__336) (31) (30) in
-      let Rt : bits 5 := subrange_vec_dec (v__336) (4) (0) in
-      let Rn : bits 5 := subrange_vec_dec (v__336) (9) (5) in
+    else if andb ((eq_vec ((subrange_vec_dec (v__372) (29) (23))) ((('b"0010001")  : mword 7))))
+              ((eq_vec ((subrange_vec_dec (v__372) (21) (10))) (((Ox"7FF")  : mword 12)))) then
+      let L := access_vec_dec (v__372) (22) in
+      let size : bits 2 := subrange_vec_dec (v__372) (31) (30) in
+      let size : bits 2 := subrange_vec_dec (v__372) (31) (30) in
+      let Rt : bits 5 := subrange_vec_dec (v__372) (4) (0) in
+      let Rn : bits 5 := subrange_vec_dec (v__372) (9) (5) in
       let size := uint (size) in
       let t : reg_index := uint (Rt) in
       let n : reg_index := uint (Rn) in
       returnM ((if eq_vec (L) (('b"1")) then Load ((size, t, n, zero_operand, true, false, false))
                 else Store ((size, t, n, zero_operand, true, None))))
-    else if eq_vec ((subrange_vec_dec (v__336) (29) (10))) (((Ox"E2FF0")  : mword 20)) then
-      let size : bits 2 := subrange_vec_dec (v__336) (31) (30) in
-      let size : bits 2 := subrange_vec_dec (v__336) (31) (30) in
-      let Rt : bits 5 := subrange_vec_dec (v__336) (4) (0) in
-      let Rn : bits 5 := subrange_vec_dec (v__336) (9) (5) in
+    else if eq_vec ((subrange_vec_dec (v__372) (29) (10))) (((Ox"E2FF0")  : mword 20)) then
+      let size : bits 2 := subrange_vec_dec (v__372) (31) (30) in
+      let size : bits 2 := subrange_vec_dec (v__372) (31) (30) in
+      let Rt : bits 5 := subrange_vec_dec (v__372) (4) (0) in
+      let Rn : bits 5 := subrange_vec_dec (v__372) (9) (5) in
       let size := uint (size) in
       let t : reg_index := uint (Rt) in
       let n : reg_index := uint (Rn) in
       returnM ((Load ((size, t, n, zero_operand, true, true, false))))
     else if andb
-              ((eq_vec ((subrange_vec_dec (v__336) (29) (16))) ((('b"00100001011111")  : mword 14))))
-              ((eq_vec ((subrange_vec_dec (v__336) (14) (10))) ((('b"11111")  : mword 5)))) then
-      let o0 := access_vec_dec (v__336) (15) in
-      let size : bits 2 := subrange_vec_dec (v__336) (31) (30) in
-      let size : bits 2 := subrange_vec_dec (v__336) (31) (30) in
-      let Rt : bits 5 := subrange_vec_dec (v__336) (4) (0) in
-      let Rn : bits 5 := subrange_vec_dec (v__336) (9) (5) in
+              ((eq_vec ((subrange_vec_dec (v__372) (29) (16))) ((('b"00100001011111")  : mword 14))))
+              ((eq_vec ((subrange_vec_dec (v__372) (14) (10))) ((('b"11111")  : mword 5)))) then
+      let o0 := access_vec_dec (v__372) (15) in
+      let size : bits 2 := subrange_vec_dec (v__372) (31) (30) in
+      let size : bits 2 := subrange_vec_dec (v__372) (31) (30) in
+      let Rt : bits 5 := subrange_vec_dec (v__372) (4) (0) in
+      let Rn : bits 5 := subrange_vec_dec (v__372) (9) (5) in
       let size := uint (size) in
       let t : reg_index := uint (Rt) in
       let n : reg_index := uint (Rn) in
       let acquire := eq_vec (o0) (('b"1")) in
       returnM ((Load ((size, t, n, zero_operand, acquire, false, true))))
-    else if andb ((eq_vec ((subrange_vec_dec (v__336) (29) (21))) ((('b"001000000")  : mword 9))))
-              ((eq_vec ((subrange_vec_dec (v__336) (14) (10))) ((('b"11111")  : mword 5))))
+    else if andb ((eq_vec ((subrange_vec_dec (v__372) (29) (21))) ((('b"001000000")  : mword 9))))
+              ((eq_vec ((subrange_vec_dec (v__372) (14) (10))) ((('b"11111")  : mword 5))))
       return
       M (ast) then
-      let o0 := access_vec_dec (v__336) (15) in
-      let size : bits 2 := subrange_vec_dec (v__336) (31) (30) in
-      let size : bits 2 := subrange_vec_dec (v__336) (31) (30) in
-      let Rt : bits 5 := subrange_vec_dec (v__336) (4) (0) in
-      let Rs : bits 5 := subrange_vec_dec (v__336) (20) (16) in
-      let Rn : bits 5 := subrange_vec_dec (v__336) (9) (5) in
+      let o0 := access_vec_dec (v__372) (15) in
+      let size : bits 2 := subrange_vec_dec (v__372) (31) (30) in
+      let size : bits 2 := subrange_vec_dec (v__372) (31) (30) in
+      let Rt : bits 5 := subrange_vec_dec (v__372) (4) (0) in
+      let Rs : bits 5 := subrange_vec_dec (v__372) (20) (16) in
+      let Rn : bits 5 := subrange_vec_dec (v__372) (9) (5) in
       let size := uint (size) in
       let t : reg_index := uint (Rt) in
       let n : reg_index := uint (Rn) in
@@ -2745,20 +3137,20 @@ Definition decode (v__336 : mword 32) : M (ast) :=
       assert_exp' (neq_int (s) (t)) "Store exclusive can't store value and success to same register" >>= fun _ =>
       assert_exp' (orb ((Z.eqb (s) (31))) ((neq_int (s) (n)))) "Store exclusive success can't be stored to address register" >>= fun _ =>
       returnM ((Store ((size, t, n, zero_operand, release, Some (s)))))
-    else if andb ((eq_vec ((subrange_vec_dec (v__336) (29) (24))) ((('b"111000")  : mword 6))))
-              ((andb ((eq_vec ((subrange_vec_dec (v__336) (21) (21))) ((('b"1")  : mword 1))))
-                  ((eq_vec ((subrange_vec_dec (v__336) (11) (10))) ((('b"00")  : mword 2))))))
+    else if andb ((eq_vec ((subrange_vec_dec (v__372) (29) (24))) ((('b"111000")  : mword 6))))
+              ((andb ((eq_vec ((subrange_vec_dec (v__372) (21) (21))) ((('b"1")  : mword 1))))
+                  ((eq_vec ((subrange_vec_dec (v__372) (11) (10))) ((('b"00")  : mword 2))))))
       return
       M (ast) then
-      let A := access_vec_dec (v__336) (23) in
-      let R' := access_vec_dec (v__336) (22) in
-      let o3 := access_vec_dec (v__336) (15) in
-      let size : bits 2 := subrange_vec_dec (v__336) (31) (30) in
-      let size : bits 2 := subrange_vec_dec (v__336) (31) (30) in
-      let opc : bits 3 := subrange_vec_dec (v__336) (14) (12) in
-      let Rt : bits 5 := subrange_vec_dec (v__336) (4) (0) in
-      let Rs : bits 5 := subrange_vec_dec (v__336) (20) (16) in
-      let Rn : bits 5 := subrange_vec_dec (v__336) (9) (5) in
+      let A := access_vec_dec (v__372) (23) in
+      let R' := access_vec_dec (v__372) (22) in
+      let o3 := access_vec_dec (v__372) (15) in
+      let size : bits 2 := subrange_vec_dec (v__372) (31) (30) in
+      let size : bits 2 := subrange_vec_dec (v__372) (31) (30) in
+      let opc : bits 3 := subrange_vec_dec (v__372) (14) (12) in
+      let Rt : bits 5 := subrange_vec_dec (v__372) (4) (0) in
+      let Rs : bits 5 := subrange_vec_dec (v__372) (20) (16) in
+      let Rn : bits 5 := subrange_vec_dec (v__372) (9) (5) in
       let size := uint (size) in
       let s : reg_index := uint (Rs) in
       let t : reg_index := uint (Rt) in
@@ -2783,17 +3175,17 @@ Definition decode (v__336 : mword 32) : M (ast) :=
       let acquire := andb ((eq_vec (A) (('b"1")))) ((neq_int (t) (31))) in
       let release := eq_vec (R') (('b"1")) in
       returnM ((AtomicRMW ((size, s, t, n, op, acquire, release))))
-    else if andb ((eq_vec ((subrange_vec_dec (v__336) (28) (24))) ((('b"01010")  : mword 5))))
-              ((eq_vec ((subrange_vec_dec (v__336) (21) (21))) ((('b"0")  : mword 1))))
+    else if andb ((eq_vec ((subrange_vec_dec (v__372) (28) (24))) ((('b"01010")  : mword 5))))
+              ((eq_vec ((subrange_vec_dec (v__372) (21) (21))) ((('b"0")  : mword 1))))
       return
       M (ast) then
-      let sf := access_vec_dec (v__336) (31) in
-      let shift : bits 2 := subrange_vec_dec (v__336) (23) (22) in
-      let opc : bits 2 := subrange_vec_dec (v__336) (30) (29) in
-      let imm6 : bits 6 := subrange_vec_dec (v__336) (15) (10) in
-      let Rn : bits 5 := subrange_vec_dec (v__336) (9) (5) in
-      let Rm : bits 5 := subrange_vec_dec (v__336) (20) (16) in
-      let Rd : bits 5 := subrange_vec_dec (v__336) (4) (0) in
+      let sf := access_vec_dec (v__372) (31) in
+      let shift : bits 2 := subrange_vec_dec (v__372) (23) (22) in
+      let opc : bits 2 := subrange_vec_dec (v__372) (30) (29) in
+      let imm6 : bits 6 := subrange_vec_dec (v__372) (15) (10) in
+      let Rn : bits 5 := subrange_vec_dec (v__372) (9) (5) in
+      let Rm : bits 5 := subrange_vec_dec (v__372) (20) (16) in
+      let Rd : bits 5 := subrange_vec_dec (v__372) (4) (0) in
       let op := decode_bitwise_op (opc) in
       (if andb ((eq_vec (sf) (('b"0")))) ((eq_vec ((access_vec_dec (imm6) (5))) (('b"1"))))
          return
@@ -2803,16 +3195,16 @@ Definition decode (v__336 : mword 32) : M (ast) :=
        else returnM (tt)) >>
       let operand := OperandRegShift ((uint (Rm), shift_bits_backwards (shift), uint (imm6))) in
       returnM ((BitwiseLogic ((sf, op, uint (Rd), uint (Rn), operand))))
-    else if eq_vec ((subrange_vec_dec (v__336) (28) (23))) ((('b"100100")  : mword 6))
+    else if eq_vec ((subrange_vec_dec (v__372) (28) (23))) ((('b"100100")  : mword 6))
       return
       M (ast) then
-      let sf := access_vec_dec (v__336) (31) in
-      let N := access_vec_dec (v__336) (22) in
-      let opc : bits 2 := subrange_vec_dec (v__336) (30) (29) in
-      let imms : bits 6 := subrange_vec_dec (v__336) (15) (10) in
-      let immr : bits 6 := subrange_vec_dec (v__336) (21) (16) in
-      let Rn : bits 5 := subrange_vec_dec (v__336) (9) (5) in
-      let Rd : bits 5 := subrange_vec_dec (v__336) (4) (0) in
+      let sf := access_vec_dec (v__372) (31) in
+      let N := access_vec_dec (v__372) (22) in
+      let opc : bits 2 := subrange_vec_dec (v__372) (30) (29) in
+      let imms : bits 6 := subrange_vec_dec (v__372) (15) (10) in
+      let immr : bits 6 := subrange_vec_dec (v__372) (21) (16) in
+      let Rn : bits 5 := subrange_vec_dec (v__372) (9) (5) in
+      let Rd : bits 5 := subrange_vec_dec (v__372) (4) (0) in
       let op := decode_bitwise_op (opc) in
       (if andb ((eq_vec (N) (('b"1")))) ((eq_vec (sf) (('b"0")))) return M (unit) then
          (fail ("64 bit mask in 32 bit bitwise operation"))
@@ -2820,13 +3212,13 @@ Definition decode (v__336 : mword 32) : M (ast) :=
        else returnM (tt)) >>
       (decode_bitmask (N) (imms) (immr) (true)) >>= fun '((mask, _)) =>
       returnM ((BitwiseLogic ((sf, op, uint (Rd), uint (Rn), OperandImm (mask)))))
-    else if eq_vec ((subrange_vec_dec (v__336) (30) (23))) (((Ox"A5")  : mword 8))
+    else if eq_vec ((subrange_vec_dec (v__372) (30) (23))) (((Ox"A5")  : mword 8))
       return
       M (ast) then
-      let sf := access_vec_dec (v__336) (31) in
-      let imm16 : bits 16 := subrange_vec_dec (v__336) (20) (5) in
-      let hw : bits 2 := subrange_vec_dec (v__336) (22) (21) in
-      let Rd : bits 5 := subrange_vec_dec (v__336) (4) (0) in
+      let sf := access_vec_dec (v__372) (31) in
+      let imm16 : bits 16 := subrange_vec_dec (v__372) (20) (5) in
+      let hw : bits 2 := subrange_vec_dec (v__372) (22) (21) in
+      let Rd : bits 5 := subrange_vec_dec (v__372) (4) (0) in
       let d : reg_index := uint (Rd) in
       (if andb ((eq_vec (sf) (('b"0")))) ((eq_vec ((access_vec_dec (hw) (1))) (('b"1"))))
          return
@@ -2835,16 +3227,16 @@ Definition decode (v__336 : mword 32) : M (ast) :=
           : M (unit)
        else returnM (tt)) >>
       returnM ((Movz ((sf, d, imm16, uint (hw)))))
-    else if eq_vec ((subrange_vec_dec (v__336) (28) (23))) ((('b"100110")  : mword 6))
+    else if eq_vec ((subrange_vec_dec (v__372) (28) (23))) ((('b"100110")  : mword 6))
       return
       M (ast) then
-      let sf := access_vec_dec (v__336) (31) in
-      let N := access_vec_dec (v__336) (22) in
-      let opc : bits 2 := subrange_vec_dec (v__336) (30) (29) in
-      let imms : bits 6 := subrange_vec_dec (v__336) (15) (10) in
-      let immr : bits 6 := subrange_vec_dec (v__336) (21) (16) in
-      let Rn : bits 5 := subrange_vec_dec (v__336) (9) (5) in
-      let Rd : bits 5 := subrange_vec_dec (v__336) (4) (0) in
+      let sf := access_vec_dec (v__372) (31) in
+      let N := access_vec_dec (v__372) (22) in
+      let opc : bits 2 := subrange_vec_dec (v__372) (30) (29) in
+      let imms : bits 6 := subrange_vec_dec (v__372) (15) (10) in
+      let immr : bits 6 := subrange_vec_dec (v__372) (21) (16) in
+      let Rn : bits 5 := subrange_vec_dec (v__372) (9) (5) in
+      let Rd : bits 5 := subrange_vec_dec (v__372) (4) (0) in
       let d : reg_index := uint (Rd) in
       let n : reg_index := uint (Rn) in
       assert_exp (eq_vec (sf) (N)) "xBFM mask sizes doesn't match operation size" >>
@@ -2858,153 +3250,153 @@ Definition decode (v__336 : mword 32) : M (ast) :=
        else if eq_vec (p0_) (('b"10")) then returnM (false)
        else (fail ("xBFM opc has unsupported value"))  : M (bool)) >>= fun (signd : bool) =>
       returnM ((BitfieldMove ((sf, signd, d, n, imms, immr))))
-    else if eq_vec ((subrange_vec_dec (v__336) (28) (21))) (((Ox"59")  : mword 8))
+    else if eq_vec ((subrange_vec_dec (v__372) (28) (21))) (((Ox"59")  : mword 8))
       return
       M (ast) then
-      let sf := access_vec_dec (v__336) (31) in
-      let op := access_vec_dec (v__336) (30) in
-      let S' := access_vec_dec (v__336) (29) in
-      let option_v : bits 3 := subrange_vec_dec (v__336) (15) (13) in
-      let imm3 : bits 3 := subrange_vec_dec (v__336) (12) (10) in
-      let Rn : bits 5 := subrange_vec_dec (v__336) (9) (5) in
-      let Rm : bits 5 := subrange_vec_dec (v__336) (20) (16) in
-      let Rd : bits 5 := subrange_vec_dec (v__336) (4) (0) in
+      let sf := access_vec_dec (v__372) (31) in
+      let op := access_vec_dec (v__372) (30) in
+      let S' := access_vec_dec (v__372) (29) in
+      let option_v : bits 3 := subrange_vec_dec (v__372) (15) (13) in
+      let imm3 : bits 3 := subrange_vec_dec (v__372) (12) (10) in
+      let Rn : bits 5 := subrange_vec_dec (v__372) (9) (5) in
+      let Rm : bits 5 := subrange_vec_dec (v__372) (20) (16) in
+      let Rd : bits 5 := subrange_vec_dec (v__372) (4) (0) in
       (decodeAddSubExt (sf) (op) (S') (option_v) (imm3) (Rm) (Rn) (Rd))
        : M (ast)
-    else if andb ((eq_vec ((subrange_vec_dec (v__336) (28) (24))) ((('b"01011")  : mword 5))))
-              ((eq_vec ((subrange_vec_dec (v__336) (21) (21))) ((('b"0")  : mword 1))))
+    else if andb ((eq_vec ((subrange_vec_dec (v__372) (28) (24))) ((('b"01011")  : mword 5))))
+              ((eq_vec ((subrange_vec_dec (v__372) (21) (21))) ((('b"0")  : mword 1))))
       return
       M (ast) then
-      let sf := access_vec_dec (v__336) (31) in
-      let op := access_vec_dec (v__336) (30) in
-      let S' := access_vec_dec (v__336) (29) in
-      let shift : bits 2 := subrange_vec_dec (v__336) (23) (22) in
-      let imm6 : bits 6 := subrange_vec_dec (v__336) (15) (10) in
-      let Rn : bits 5 := subrange_vec_dec (v__336) (9) (5) in
-      let Rm : bits 5 := subrange_vec_dec (v__336) (20) (16) in
-      let Rd : bits 5 := subrange_vec_dec (v__336) (4) (0) in
+      let sf := access_vec_dec (v__372) (31) in
+      let op := access_vec_dec (v__372) (30) in
+      let S' := access_vec_dec (v__372) (29) in
+      let shift : bits 2 := subrange_vec_dec (v__372) (23) (22) in
+      let imm6 : bits 6 := subrange_vec_dec (v__372) (15) (10) in
+      let Rn : bits 5 := subrange_vec_dec (v__372) (9) (5) in
+      let Rm : bits 5 := subrange_vec_dec (v__372) (20) (16) in
+      let Rd : bits 5 := subrange_vec_dec (v__372) (4) (0) in
       (decodeAddSubShift (sf) (op) (S') (shift) (imm6) (Rm) (Rn) (Rd))
        : M (ast)
-    else if eq_vec ((subrange_vec_dec (v__336) (28) (23))) ((('b"100010")  : mword 6)) then
-      let sf := access_vec_dec (v__336) (31) in
-      let op := access_vec_dec (v__336) (30) in
-      let S' := access_vec_dec (v__336) (29) in
-      let sh := access_vec_dec (v__336) (22) in
-      let imm12 : bits 12 := subrange_vec_dec (v__336) (21) (10) in
-      let Rn : bits 5 := subrange_vec_dec (v__336) (9) (5) in
-      let Rd : bits 5 := subrange_vec_dec (v__336) (4) (0) in
+    else if eq_vec ((subrange_vec_dec (v__372) (28) (23))) ((('b"100010")  : mword 6)) then
+      let sf := access_vec_dec (v__372) (31) in
+      let op := access_vec_dec (v__372) (30) in
+      let S' := access_vec_dec (v__372) (29) in
+      let sh := access_vec_dec (v__372) (22) in
+      let imm12 : bits 12 := subrange_vec_dec (v__372) (21) (10) in
+      let Rn : bits 5 := subrange_vec_dec (v__372) (9) (5) in
+      let Rd : bits 5 := subrange_vec_dec (v__372) (4) (0) in
       returnM ((decodeAddSubImm (sf) (op) (S') (sh) (imm12) (Rn) (Rd)))
-    else if andb ((eq_vec ((subrange_vec_dec (v__336) (29) (23))) ((('b"0010001")  : mword 7))))
-              ((andb ((eq_vec ((subrange_vec_dec (v__336) (21) (21))) ((('b"1")  : mword 1))))
-                  ((eq_vec ((subrange_vec_dec (v__336) (14) (10))) ((('b"11111")  : mword 5))))))
+    else if andb ((eq_vec ((subrange_vec_dec (v__372) (29) (23))) ((('b"0010001")  : mword 7))))
+              ((andb ((eq_vec ((subrange_vec_dec (v__372) (21) (21))) ((('b"1")  : mword 1))))
+                  ((eq_vec ((subrange_vec_dec (v__372) (14) (10))) ((('b"11111")  : mword 5))))))
       return
       M (ast) then
       (fail ("Instruction not supported by design: CAS/CASB/CASH variants"))
        : M (ast)
-    else if andb ((eq_vec ((subrange_vec_dec (v__336) (30) (21))) ((('b"0011010100")  : mword 10))))
-              ((eq_vec ((subrange_vec_dec (v__336) (11) (10))) ((('b"00")  : mword 2))))
+    else if andb ((eq_vec ((subrange_vec_dec (v__372) (30) (21))) ((('b"0011010100")  : mword 10))))
+              ((eq_vec ((subrange_vec_dec (v__372) (11) (10))) ((('b"00")  : mword 2))))
       return
       M (ast) then
       (fail ("Instruction not supported by design: CSEL"))
        : M (ast)
-    else if andb ((eq_vec ((subrange_vec_dec (v__336) (31) (12))) (((Ox"D5033")  : mword 20))))
-              ((eq_vec ((subrange_vec_dec (v__336) (7) (0))) (((Ox"BF")  : mword 8))))
+    else if andb ((eq_vec ((subrange_vec_dec (v__372) (31) (12))) (((Ox"D5033")  : mword 20))))
+              ((eq_vec ((subrange_vec_dec (v__372) (7) (0))) (((Ox"BF")  : mword 8))))
       return
       M (ast) then
-      let CRm : bits 4 := subrange_vec_dec (v__336) (11) (8) in
+      let CRm : bits 4 := subrange_vec_dec (v__372) (11) (8) in
       (decodeDataBarrier (CRm) (false))
        : M (ast)
-    else if andb ((eq_vec ((subrange_vec_dec (v__336) (31) (12))) (((Ox"D5033")  : mword 20))))
-              ((eq_vec ((subrange_vec_dec (v__336) (7) (0))) (((Ox"9F")  : mword 8))))
+    else if andb ((eq_vec ((subrange_vec_dec (v__372) (31) (12))) (((Ox"D5033")  : mword 20))))
+              ((eq_vec ((subrange_vec_dec (v__372) (7) (0))) (((Ox"9F")  : mword 8))))
       return
       M (ast) then
-      let CRm : bits 4 := subrange_vec_dec (v__336) (11) (8) in
+      let CRm : bits 4 := subrange_vec_dec (v__372) (11) (8) in
       (decodeDataBarrier (CRm) (true))
        : M (ast)
-    else if andb ((eq_vec ((subrange_vec_dec (v__336) (31) (12))) (((Ox"D5033")  : mword 20))))
-              ((eq_vec ((subrange_vec_dec (v__336) (7) (0))) (((Ox"DF")  : mword 8)))) then
+    else if andb ((eq_vec ((subrange_vec_dec (v__372) (31) (12))) (((Ox"D5033")  : mword 20))))
+              ((eq_vec ((subrange_vec_dec (v__372) (7) (0))) (((Ox"DF")  : mword 8)))) then
       returnM ((InstructionSynchronizationBarrier (tt)))
-    else if eq_vec (v__336) (('b"11010101000000110010000000011111")) then returnM ((Nop (tt)))
-    else if eq_vec ((subrange_vec_dec (v__336) (30) (25))) ((('b"011010")  : mword 6)) then
-      let sf := access_vec_dec (v__336) (31) in
-      let op := access_vec_dec (v__336) (24) in
-      let imm19 : bits 19 := subrange_vec_dec (v__336) (23) (5) in
-      let Rt : bits 5 := subrange_vec_dec (v__336) (4) (0) in
+    else if eq_vec (v__372) (('b"11010101000000110010000000011111")) then returnM ((Nop (tt)))
+    else if eq_vec ((subrange_vec_dec (v__372) (30) (25))) ((('b"011010")  : mword 6)) then
+      let sf := access_vec_dec (v__372) (31) in
+      let op := access_vec_dec (v__372) (24) in
+      let imm19 : bits 19 := subrange_vec_dec (v__372) (23) (5) in
+      let Rt : bits 5 := subrange_vec_dec (v__372) (4) (0) in
       returnM ((decodeCompareAndBranch (sf) (op) (imm19) (Rt)))
-    else if eq_vec ((subrange_vec_dec (v__336) (30) (25))) ((('b"011011")  : mword 6)) then
-      let b5 := access_vec_dec (v__336) (31) in
-      let op := access_vec_dec (v__336) (24) in
-      let imm14 : bits 14 := subrange_vec_dec (v__336) (18) (5) in
-      let b40 : bits 5 := subrange_vec_dec (v__336) (23) (19) in
-      let Rt : bits 5 := subrange_vec_dec (v__336) (4) (0) in
+    else if eq_vec ((subrange_vec_dec (v__372) (30) (25))) ((('b"011011")  : mword 6)) then
+      let b5 := access_vec_dec (v__372) (31) in
+      let op := access_vec_dec (v__372) (24) in
+      let imm14 : bits 14 := subrange_vec_dec (v__372) (18) (5) in
+      let b40 : bits 5 := subrange_vec_dec (v__372) (23) (19) in
+      let Rt : bits 5 := subrange_vec_dec (v__372) (4) (0) in
       returnM ((decodeTestAndBranch (b5) (op) (b40) (imm14) (Rt)))
-    else if eq_vec ((subrange_vec_dec (v__336) (31) (26))) ((('b"000101")  : mword 6)) then
-      let imm26 : bits 26 := subrange_vec_dec (v__336) (25) (0) in
+    else if eq_vec ((subrange_vec_dec (v__372) (31) (26))) ((('b"000101")  : mword 6)) then
+      let imm26 : bits 26 := subrange_vec_dec (v__372) (25) (0) in
       let offset : bits 64 := sign_extend ((concat_vec (imm26) (('b"00")))) (64) in
       returnM ((Branch (offset)))
-    else if andb ((eq_vec ((subrange_vec_dec (v__336) (31) (24))) (((Ox"54")  : mword 8))))
-              ((eq_vec ((subrange_vec_dec (v__336) (4) (4))) ((('b"0")  : mword 1)))) then
-      let imm19 : bits 19 := subrange_vec_dec (v__336) (23) (5) in
-      let cond : bits 4 := subrange_vec_dec (v__336) (3) (0) in
+    else if andb ((eq_vec ((subrange_vec_dec (v__372) (31) (24))) (((Ox"54")  : mword 8))))
+              ((eq_vec ((subrange_vec_dec (v__372) (4) (4))) ((('b"0")  : mword 1)))) then
+      let imm19 : bits 19 := subrange_vec_dec (v__372) (23) (5) in
+      let cond : bits 4 := subrange_vec_dec (v__372) (3) (0) in
       let offset : bits 64 := sign_extend ((concat_vec (imm19) (('b"00")))) (64) in
       returnM ((ConditionalBranch ((offset, cond_bits_backwards (cond)))))
-    else if eq_vec ((subrange_vec_dec (v__336) (28) (24))) ((('b"10000")  : mword 5)) then
-      let page := access_vec_dec (v__336) (31) in
-      let immlo : bits 2 := subrange_vec_dec (v__336) (30) (29) in
-      let immhi : bits 19 := subrange_vec_dec (v__336) (23) (5) in
-      let Rd : bits 5 := subrange_vec_dec (v__336) (4) (0) in
+    else if eq_vec ((subrange_vec_dec (v__372) (28) (24))) ((('b"10000")  : mword 5)) then
+      let page := access_vec_dec (v__372) (31) in
+      let immlo : bits 2 := subrange_vec_dec (v__372) (30) (29) in
+      let immhi : bits 19 := subrange_vec_dec (v__372) (23) (5) in
+      let Rd : bits 5 := subrange_vec_dec (v__372) (4) (0) in
       let is_page := eq_vec (page) (('b"1")) in
       let offset : bits 64 :=
         if is_page then sign_extend ((concat_vec ((concat_vec (immhi) (immlo))) ((Ox"000")))) (64)
         else sign_extend ((concat_vec (immhi) (immlo))) (64) in
       returnM ((PCRelativeAddress ((is_page, uint (Rd), offset))))
     else if andb
-              ((eq_vec ((subrange_vec_dec (v__336) (31) (10)))
+              ((eq_vec ((subrange_vec_dec (v__372) (31) (10)))
                   ((('b"1101011000011111000000")
                    : mword 22))))
-              ((eq_vec ((subrange_vec_dec (v__336) (4) (0))) ((('b"00000")  : mword 5)))) then
-      let Rn : bits 5 := subrange_vec_dec (v__336) (9) (5) in
+              ((eq_vec ((subrange_vec_dec (v__372) (4) (0))) ((('b"00000")  : mword 5)))) then
+      let Rn : bits 5 := subrange_vec_dec (v__372) (9) (5) in
       returnM ((BranchRegister ((uint (Rn)))))
-    else if eq_vec ((subrange_vec_dec (v__336) (31) (19))) ((('b"1101010100001")  : mword 13))
+    else if eq_vec ((subrange_vec_dec (v__372) (31) (19))) ((('b"1101010100001")  : mword 13))
       return
       M (ast) then
-      let op2 : bits 3 := subrange_vec_dec (v__336) (7) (5) in
-      let op1 : bits 3 := subrange_vec_dec (v__336) (18) (16) in
-      let Rt : bits 5 := subrange_vec_dec (v__336) (4) (0) in
-      let CRn : bits 4 := subrange_vec_dec (v__336) (15) (12) in
-      let CRm : bits 4 := subrange_vec_dec (v__336) (11) (8) in
+      let op2 : bits 3 := subrange_vec_dec (v__372) (7) (5) in
+      let op1 : bits 3 := subrange_vec_dec (v__372) (18) (16) in
+      let Rt : bits 5 := subrange_vec_dec (v__372) (4) (0) in
+      let CRn : bits 4 := subrange_vec_dec (v__372) (15) (12) in
+      let CRm : bits 4 := subrange_vec_dec (v__372) (11) (8) in
       (decodeTLBI (op1) (CRn) (CRm) (op2) (Rt))
        : M (ast)
     else if andb
-              ((eq_vec ((subrange_vec_dec (v__336) (31) (21))) ((('b"11010100000")  : mword 11))))
-              ((eq_vec ((subrange_vec_dec (v__336) (4) (0))) ((('b"00001")  : mword 5)))) then
-      let imm16 : bits 16 := subrange_vec_dec (v__336) (20) (5) in
+              ((eq_vec ((subrange_vec_dec (v__372) (31) (21))) ((('b"11010100000")  : mword 11))))
+              ((eq_vec ((subrange_vec_dec (v__372) (4) (0))) ((('b"00001")  : mword 5)))) then
+      let imm16 : bits 16 := subrange_vec_dec (v__372) (20) (5) in
       returnM ((SupervisorCall (imm16)))
     else if andb
-              ((eq_vec ((subrange_vec_dec (v__336) (31) (21))) ((('b"11010100000")  : mword 11))))
-              ((eq_vec ((subrange_vec_dec (v__336) (4) (0))) ((('b"00010")  : mword 5)))) then
-      let imm16 : bits 16 := subrange_vec_dec (v__336) (20) (5) in
+              ((eq_vec ((subrange_vec_dec (v__372) (31) (21))) ((('b"11010100000")  : mword 11))))
+              ((eq_vec ((subrange_vec_dec (v__372) (4) (0))) ((('b"00010")  : mword 5)))) then
+      let imm16 : bits 16 := subrange_vec_dec (v__372) (20) (5) in
       returnM ((HypervisorCall (imm16)))
-    else if eq_vec (v__336) (('b"11010110100111110000001111100000")) then
+    else if eq_vec (v__372) (('b"11010110100111110000001111100000")) then
       returnM ((ExceptionReturn (tt)))
-    else if andb ((eq_vec ((subrange_vec_dec (v__336) (31) (22))) ((('b"1101010100")  : mword 10))))
-              ((eq_vec ((subrange_vec_dec (v__336) (20) (20))) ((('b"1")  : mword 1)))) then
-      let L := access_vec_dec (v__336) (21) in
-      let o0 := access_vec_dec (v__336) (19) in
-      let op2 : bits 3 := subrange_vec_dec (v__336) (7) (5) in
-      let op1 : bits 3 := subrange_vec_dec (v__336) (18) (16) in
-      let Rt : bits 5 := subrange_vec_dec (v__336) (4) (0) in
-      let CRn : bits 4 := subrange_vec_dec (v__336) (15) (12) in
-      let CRm : bits 4 := subrange_vec_dec (v__336) (11) (8) in
+    else if andb ((eq_vec ((subrange_vec_dec (v__372) (31) (22))) ((('b"1101010100")  : mword 10))))
+              ((eq_vec ((subrange_vec_dec (v__372) (20) (20))) ((('b"1")  : mword 1)))) then
+      let L := access_vec_dec (v__372) (21) in
+      let o0 := access_vec_dec (v__372) (19) in
+      let op2 : bits 3 := subrange_vec_dec (v__372) (7) (5) in
+      let op1 : bits 3 := subrange_vec_dec (v__372) (18) (16) in
+      let Rt : bits 5 := subrange_vec_dec (v__372) (4) (0) in
+      let CRn : bits 4 := subrange_vec_dec (v__372) (15) (12) in
+      let CRm : bits 4 := subrange_vec_dec (v__372) (11) (8) in
       let op0 : bits 2 := concat_vec (('b"1")) (o0) in
       returnM ((decodeSystemRegisterMove ((eq_vec (L) (('b"1")))) (op0) (op1) (CRn) (CRm) (op2) (Rt)))
     else if andb
-              ((eq_vec ((subrange_vec_dec (v__336) (31) (19))) ((('b"1101010100000")  : mword 13))))
-              ((andb ((eq_vec ((subrange_vec_dec (v__336) (15) (12))) (((Ox"4")  : mword 4))))
-                  ((eq_vec ((subrange_vec_dec (v__336) (4) (0))) ((('b"11111")  : mword 5)))))) then
-      let op2 : bits 3 := subrange_vec_dec (v__336) (7) (5) in
-      let op1 : bits 3 := subrange_vec_dec (v__336) (18) (16) in
-      let CRm : bits 4 := subrange_vec_dec (v__336) (11) (8) in
+              ((eq_vec ((subrange_vec_dec (v__372) (31) (19))) ((('b"1101010100000")  : mword 13))))
+              ((andb ((eq_vec ((subrange_vec_dec (v__372) (15) (12))) (((Ox"4")  : mword 4))))
+                  ((eq_vec ((subrange_vec_dec (v__372) (4) (0))) ((('b"11111")  : mword 5)))))) then
+      let op2 : bits 3 := subrange_vec_dec (v__372) (7) (5) in
+      let op1 : bits 3 := subrange_vec_dec (v__372) (18) (16) in
+      let CRm : bits 4 := subrange_vec_dec (v__372) (11) (8) in
       returnM ((SysRegImm ((op1, CRm, op2))))
     else (fail ("Unsupported Encoding"))  : M (ast))
     : M (ast).
@@ -3121,56 +3513,58 @@ Definition initialize_registers '(tt : unit) : M (unit) :=
    (undefined_bitvector (64)) >>= fun (w__48 : mword 64) =>
    write_reg FAR_EL3 w__48 >>
    (undefined_bitvector (64)) >>= fun (w__49 : mword 64) =>
-   write_reg PAR_EL1 w__49 >>
+   write_reg HPFAR_EL2 w__49 >>
    (undefined_bitvector (64)) >>= fun (w__50 : mword 64) =>
-   write_reg TTBR0_EL1 w__50 >>
+   write_reg PAR_EL1 w__50 >>
    (undefined_bitvector (64)) >>= fun (w__51 : mword 64) =>
-   write_reg TTBR1_EL1 w__51 >>
+   write_reg TTBR0_EL1 w__51 >>
    (undefined_bitvector (64)) >>= fun (w__52 : mword 64) =>
-   write_reg TTBR0_EL2 w__52 >>
+   write_reg TTBR1_EL1 w__52 >>
    (undefined_bitvector (64)) >>= fun (w__53 : mword 64) =>
-   write_reg TTBR1_EL2 w__53 >>
+   write_reg TTBR0_EL2 w__53 >>
    (undefined_bitvector (64)) >>= fun (w__54 : mword 64) =>
-   write_reg TTBR0_EL3 w__54 >>
+   write_reg TTBR1_EL2 w__54 >>
    (undefined_bitvector (64)) >>= fun (w__55 : mword 64) =>
-   write_reg VTTBR_EL2 w__55 >>
+   write_reg TTBR0_EL3 w__55 >>
    (undefined_bitvector (64)) >>= fun (w__56 : mword 64) =>
-   write_reg VBAR_EL1 w__56 >>
+   write_reg VTTBR_EL2 w__56 >>
    (undefined_bitvector (64)) >>= fun (w__57 : mword 64) =>
-   write_reg VBAR_EL2 w__57 >>
+   write_reg VBAR_EL1 w__57 >>
    (undefined_bitvector (64)) >>= fun (w__58 : mword 64) =>
-   write_reg VBAR_EL3 w__58 >>
+   write_reg VBAR_EL2 w__58 >>
    (undefined_bitvector (64)) >>= fun (w__59 : mword 64) =>
-   write_reg SPSR_EL1 w__59 >>
+   write_reg VBAR_EL3 w__59 >>
    (undefined_bitvector (64)) >>= fun (w__60 : mword 64) =>
-   write_reg SPSR_EL2 w__60 >>
+   write_reg SPSR_EL1 w__60 >>
    (undefined_bitvector (64)) >>= fun (w__61 : mword 64) =>
-   write_reg SPSR_EL3 w__61 >>
+   write_reg SPSR_EL2 w__61 >>
    (undefined_bitvector (64)) >>= fun (w__62 : mword 64) =>
-   write_reg ID_AA64MMFR0_EL1 w__62 >>
+   write_reg SPSR_EL3 w__62 >>
    (undefined_bitvector (64)) >>= fun (w__63 : mword 64) =>
-   write_reg ID_AA64MMFR1_EL1 w__63 >>
+   write_reg ID_AA64MMFR0_EL1 w__63 >>
    (undefined_bitvector (64)) >>= fun (w__64 : mword 64) =>
-   write_reg ID_AA64MMFR2_EL1 w__64 >>
+   write_reg ID_AA64MMFR1_EL1 w__64 >>
    (undefined_bitvector (64)) >>= fun (w__65 : mword 64) =>
-   write_reg ID_AA64MMFR3_EL1 w__65 >>
+   write_reg ID_AA64MMFR2_EL1 w__65 >>
    (undefined_bitvector (64)) >>= fun (w__66 : mword 64) =>
-   write_reg ID_AA64MMFR4_EL1 w__66 >>
+   write_reg ID_AA64MMFR3_EL1 w__66 >>
    (undefined_bitvector (64)) >>= fun (w__67 : mword 64) =>
-   write_reg TCR_EL1 w__67 >>
+   write_reg ID_AA64MMFR4_EL1 w__67 >>
    (undefined_bitvector (64)) >>= fun (w__68 : mword 64) =>
-   write_reg TCR_EL2 w__68 >>
+   write_reg TCR_EL1 w__68 >>
    (undefined_bitvector (64)) >>= fun (w__69 : mword 64) =>
-   write_reg TCR_EL3 w__69 >>
+   write_reg TCR_EL2 w__69 >>
    (undefined_bitvector (64)) >>= fun (w__70 : mword 64) =>
-   write_reg VTCR_EL2 w__70 >>
+   write_reg TCR_EL3 w__70 >>
    (undefined_bitvector (64)) >>= fun (w__71 : mword 64) =>
-   write_reg SCTLR_EL1 w__71 >>
+   write_reg VTCR_EL2 w__71 >>
    (undefined_bitvector (64)) >>= fun (w__72 : mword 64) =>
-   write_reg SCTLR_EL2 w__72 >>
+   write_reg SCTLR_EL1 w__72 >>
    (undefined_bitvector (64)) >>= fun (w__73 : mword 64) =>
-   write_reg SCTLR_EL3 w__73 >>
-   (undefined_bitvector (64)) >>= fun (w__74 : mword 64) => write_reg HCR_EL2 w__74  : M (unit).
+   write_reg SCTLR_EL2 w__73 >>
+   (undefined_bitvector (64)) >>= fun (w__74 : mword 64) =>
+   write_reg SCTLR_EL3 w__74 >>
+   (undefined_bitvector (64)) >>= fun (w__75 : mword 64) => write_reg HCR_EL2 w__75  : M (unit).
 
 Definition sail_model_init (_ : unit) : M (unit) := (initialize_registers (tt))  : M (unit).
 

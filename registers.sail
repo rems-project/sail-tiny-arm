@@ -167,6 +167,7 @@ register ESR_EL3 : bits(64)
 register FAR_EL1 : bits(64)
 register FAR_EL2 : bits(64)
 register FAR_EL3 : bits(64)
+register HPFAR_EL2 : bits(64)
 
 register PAR_EL1 : bits(64)
 

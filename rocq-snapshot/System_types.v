@@ -2666,6 +2666,47 @@ Instance dummy_Permissions : Inhabited (Permissions) := {
 |} }.
 
 
+Record S2Permissions := {
+  S2Permissions_allow_read : bool;
+  S2Permissions_allow_write : bool;
+  S2Permissions_allow_unprivileged_exec : bool;
+  S2Permissions_allow_privileged_exec : bool;
+}.
+Arguments S2Permissions : clear implicits.
+#[export]
+Instance Decidable_eq_S2Permissions : EqDecision S2Permissions.
+   intros [x0 x1 x2 x3].
+   intros [y0 y1 y2 y3].
+  cmp_record_field x0 y0.
+  cmp_record_field x1 y1.
+  cmp_record_field x2 y2.
+  cmp_record_field x3 y3.
+left; subst; reflexivity.
+Defined.
+#[export]
+Instance Countable_S2Permissions : Countable S2Permissions.
+refine {|
+  encode x := encode (S2Permissions_allow_read x, S2Permissions_allow_write x, S2Permissions_allow_unprivileged_exec x, S2Permissions_allow_privileged_exec x);
+  decode x := '(x0, x1, x2, x3) ← decode x;
+              mret (Build_S2Permissions x0 x1 x2 x3)
+|}.
+abstract (
+  intros [x0 x1 x2 x3];
+  rewrite decode_encode;
+  reflexivity).
+Defined.
+
+#[export] Instance eta_S2Permissions : Settable _ := settable! Build_S2Permissions <S2Permissions_allow_read; S2Permissions_allow_write; S2Permissions_allow_unprivileged_exec; S2Permissions_allow_privileged_exec>.
+#[export]
+Instance dummy_S2Permissions : Inhabited (S2Permissions) := {
+  inhabitant := {|
+    S2Permissions_allow_read := inhabitant;
+    S2Permissions_allow_write := inhabitant;
+    S2Permissions_allow_unprivileged_exec := inhabitant;
+    S2Permissions_allow_privileged_exec := inhabitant
+|} }.
+
+
 Inductive extend_type := UXTB | UXTH | UXTW | UXTX | SXTB | SXTH | SXTW | SXTX.
 Definition num_of_extend_type (arg_ : extend_type) : Z :=
    match arg_ with
@@ -3310,6 +3351,7 @@ Variant register_bitvector_64 :=
   | FAR_EL1
   | FAR_EL2
   | FAR_EL3
+  | HPFAR_EL2
   | PAR_EL1
   | TTBR0_EL1
   | TTBR1_EL1
@@ -3385,32 +3427,33 @@ Definition num_of_register_bitvector_64 (r : register_bitvector_64) : Z :=
   | FAR_EL1 => 42
   | FAR_EL2 => 43
   | FAR_EL3 => 44
-  | PAR_EL1 => 45
-  | TTBR0_EL1 => 46
-  | TTBR1_EL1 => 47
-  | TTBR0_EL2 => 48
-  | TTBR1_EL2 => 49
-  | TTBR0_EL3 => 50
-  | VTTBR_EL2 => 51
-  | VBAR_EL1 => 52
-  | VBAR_EL2 => 53
-  | VBAR_EL3 => 54
-  | SPSR_EL1 => 55
-  | SPSR_EL2 => 56
-  | SPSR_EL3 => 57
-  | ID_AA64MMFR0_EL1 => 58
-  | ID_AA64MMFR1_EL1 => 59
-  | ID_AA64MMFR2_EL1 => 60
-  | ID_AA64MMFR3_EL1 => 61
-  | ID_AA64MMFR4_EL1 => 62
-  | TCR_EL1 => 63
-  | TCR_EL2 => 64
-  | TCR_EL3 => 65
-  | VTCR_EL2 => 66
-  | SCTLR_EL1 => 67
-  | SCTLR_EL2 => 68
-  | SCTLR_EL3 => 69
-  | HCR_EL2 => 70
+  | HPFAR_EL2 => 45
+  | PAR_EL1 => 46
+  | TTBR0_EL1 => 47
+  | TTBR1_EL1 => 48
+  | TTBR0_EL2 => 49
+  | TTBR1_EL2 => 50
+  | TTBR0_EL3 => 51
+  | VTTBR_EL2 => 52
+  | VBAR_EL1 => 53
+  | VBAR_EL2 => 54
+  | VBAR_EL3 => 55
+  | SPSR_EL1 => 56
+  | SPSR_EL2 => 57
+  | SPSR_EL3 => 58
+  | ID_AA64MMFR0_EL1 => 59
+  | ID_AA64MMFR1_EL1 => 60
+  | ID_AA64MMFR2_EL1 => 61
+  | ID_AA64MMFR3_EL1 => 62
+  | ID_AA64MMFR4_EL1 => 63
+  | TCR_EL1 => 64
+  | TCR_EL2 => 65
+  | TCR_EL3 => 66
+  | VTCR_EL2 => 67
+  | SCTLR_EL1 => 68
+  | SCTLR_EL2 => 69
+  | SCTLR_EL3 => 70
+  | HCR_EL2 => 71
   end.
 Definition register_bitvector_64_of_num (i : Z) : register_bitvector_64 :=
   match i with
@@ -3459,32 +3502,33 @@ Definition register_bitvector_64_of_num (i : Z) : register_bitvector_64 :=
   | 42 => FAR_EL1
   | 43 => FAR_EL2
   | 44 => FAR_EL3
-  | 45 => PAR_EL1
-  | 46 => TTBR0_EL1
-  | 47 => TTBR1_EL1
-  | 48 => TTBR0_EL2
-  | 49 => TTBR1_EL2
-  | 50 => TTBR0_EL3
-  | 51 => VTTBR_EL2
-  | 52 => VBAR_EL1
-  | 53 => VBAR_EL2
-  | 54 => VBAR_EL3
-  | 55 => SPSR_EL1
-  | 56 => SPSR_EL2
-  | 57 => SPSR_EL3
-  | 58 => ID_AA64MMFR0_EL1
-  | 59 => ID_AA64MMFR1_EL1
-  | 60 => ID_AA64MMFR2_EL1
-  | 61 => ID_AA64MMFR3_EL1
-  | 62 => ID_AA64MMFR4_EL1
-  | 63 => TCR_EL1
-  | 64 => TCR_EL2
-  | 65 => TCR_EL3
-  | 66 => VTCR_EL2
-  | 67 => SCTLR_EL1
-  | 68 => SCTLR_EL2
-  | 69 => SCTLR_EL3
-  | 70 => HCR_EL2
+  | 45 => HPFAR_EL2
+  | 46 => PAR_EL1
+  | 47 => TTBR0_EL1
+  | 48 => TTBR1_EL1
+  | 49 => TTBR0_EL2
+  | 50 => TTBR1_EL2
+  | 51 => TTBR0_EL3
+  | 52 => VTTBR_EL2
+  | 53 => VBAR_EL1
+  | 54 => VBAR_EL2
+  | 55 => VBAR_EL3
+  | 56 => SPSR_EL1
+  | 57 => SPSR_EL2
+  | 58 => SPSR_EL3
+  | 59 => ID_AA64MMFR0_EL1
+  | 60 => ID_AA64MMFR1_EL1
+  | 61 => ID_AA64MMFR2_EL1
+  | 62 => ID_AA64MMFR3_EL1
+  | 63 => ID_AA64MMFR4_EL1
+  | 64 => TCR_EL1
+  | 65 => TCR_EL2
+  | 66 => TCR_EL3
+  | 67 => VTCR_EL2
+  | 68 => SCTLR_EL1
+  | 69 => SCTLR_EL2
+  | 70 => SCTLR_EL3
+  | 71 => HCR_EL2
   | _ => _PC
   end.
 Lemma register_bitvector_64_num_of_roundtrip (x : register_bitvector_64) : register_bitvector_64_of_num (num_of_register_bitvector_64 x) = x.
@@ -3561,6 +3605,7 @@ Definition register_bitvector_64_list : list (string * register_bitvector_64) :=
   ("FAR_EL1", FAR_EL1);
   ("FAR_EL2", FAR_EL2);
   ("FAR_EL3", FAR_EL3);
+  ("HPFAR_EL2", HPFAR_EL2);
   ("PAR_EL1", PAR_EL1);
   ("TTBR0_EL1", TTBR0_EL1);
   ("TTBR1_EL1", TTBR1_EL1);
@@ -3875,6 +3920,8 @@ Definition FAR_EL2_ref : register_ref _ :=
   Build_register_ref register type_of_register _ "FAR_EL2" FAR_EL2 (fun x => x) (fun x => x).
 Definition FAR_EL3_ref : register_ref _ :=
   Build_register_ref register type_of_register _ "FAR_EL3" FAR_EL3 (fun x => x) (fun x => x).
+Definition HPFAR_EL2_ref : register_ref _ :=
+  Build_register_ref register type_of_register _ "HPFAR_EL2" HPFAR_EL2 (fun x => x) (fun x => x).
 Definition PAR_EL1_ref : register_ref _ :=
   Build_register_ref register type_of_register _ "PAR_EL1" PAR_EL1 (fun x => x) (fun x => x).
 Definition TTBR0_EL1_ref : register_ref _ :=

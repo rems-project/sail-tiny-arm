@@ -28,6 +28,31 @@ function extract_perms_leaf(descriptor : bits(64)) -> Permissions = {
   }
 }
 
+struct S2Permissions = {
+  allow_read : bool,
+  allow_write : bool,
+  allow_unprivileged_exec : bool,
+  allow_privileged_exec : bool,
+}
+
+function extract_s2_perms_leaf(descriptor : bits(64)) -> S2Permissions = {
+  let s2ap = descriptor[7..6];
+  let (allow_px, allow_ux) : (bool, bool) =
+    match descriptor[54..53] {
+      0b00 => (true, true),
+      0b01 => (false, true),
+      0b10 => (false, false),
+      0b11 => (true, false),
+    };
+
+  return struct {
+    allow_read = s2ap[0] == 0b1,
+    allow_write = s2ap[1] == 0b1,
+    allow_unprivileged_exec = allow_ux,
+    allow_privileged_exec = allow_px,
+  }
+}
+
 function leaf_access_flag_set(descriptor : bits(64)) -> bool = {
   descriptor[10] == 0b1
 }
@@ -42,6 +67,14 @@ function create_AccessDescriptorTTW (toplevel : bool, varange : VARange) -> Acce
   accdesc.read = true;
   accdesc.toplevel = toplevel;
   accdesc.varange = varange;
+  return(accdesc)
+}
+
+function create_AccessDescriptorS2TTW (accdesc_in : AccessDescriptor) -> AccessDescriptor = {
+  var accdesc : AccessDescriptor = base_AccessDescriptor(AccessType_TTW);
+  accdesc.el = accdesc_in.el;
+  accdesc.ss = accdesc_in.ss;
+  accdesc.read = true;
   return(accdesc)
 }
 
@@ -71,6 +104,10 @@ function stage1_enabled (regime : Regime, el : bits(2)) -> bool = {
   }
 }
 
+function stage2_enabled () -> bool = {
+  HCR_EL2[0] == 0b1 & not_bool(effective_tge())
+}
+
 function get_VARange (va : bits(64)) -> VARange = {
   if va[48] == 0b0 then {
     VARange_LOWER
@@ -97,6 +134,10 @@ function va_out_of_range (regime : Regime, va : bits(64)) -> bool = {
   }
 }
 
+function ipa_out_of_range (ipa : bits(56)) -> bool = {
+  ipa[55..48] != 0x00
+}
+
 function get_ttbr (regime : Regime, varange : VARange) -> bits(64) = {
   match (regime, varange) {
     (Regime_EL10, VARange_LOWER) => TTBR0_EL1,
@@ -115,6 +156,12 @@ function get_translation_base_address (regime : Regime, varange : VARange) -> bi
   return baddr
 }
 
+function get_s2_translation_base_address () -> bits(56) = {
+  var baddr = sail_zeros(56);
+  baddr[47 .. 12] = VTTBR_EL2[47 .. 12];
+  return baddr
+}
+
 function ASID_read (regime : Regime) -> bits(16) = {
   match regime {
     Regime_EL10 =>
@@ -130,6 +177,10 @@ function ASID_read (regime : Regime) -> bits(16) = {
     Regime_EL2 => 0x0000,
     _ => fail("Unsupported translation regime")
   }
+}
+
+function VMID_read () -> bits(16) = {
+  slice(VTTBR_EL2, 48, 16)
 }
 
 function is_fault (addrdesc : AddressDescriptor) -> bool = {
@@ -181,6 +232,31 @@ function check_permission (
   }
 }
 
+/* If it returns true, the Stage 2 access is allowed */
+function check_s2_permission (
+  perms : S2Permissions,
+  accdesc : AccessDescriptor
+) -> bool = {
+  if accdesc.acctype == AccessType_IFETCH then {
+    let at_el0 = accdesc.el == 0b00;
+    if at_el0 then {
+      return perms.allow_unprivileged_exec;
+    } else {
+      return perms.allow_privileged_exec;
+    }
+  };
+
+  if accdesc.read & not_bool(perms.allow_read) then {
+    return false;
+  };
+
+  if accdesc.write & not_bool(perms.allow_write) then {
+    return false;
+  };
+
+  return true;
+}
+
 function get_TTEntryAddress (level : range(0, 3), ia : bits(64), baseaddress : bits(56)) -> bits(56) = {
   let 'stride = 9;
   let 'lsb = (3 - level) * stride + 12;
@@ -212,7 +288,86 @@ function decode_desc_type(descriptor : bits(64), level : int) -> DescriptorType 
   }
 }
 
-function pgt_walk(regime : Regime, va : bits(64), accdesc : AccessDescriptor) -> AddressDescriptor = {
+function s2_pgt_walk(
+  ipa : bits(56),
+  va : bits(64),
+  s2_accdesc : AccessDescriptor,
+  orig_accdesc : AccessDescriptor
+) -> AddressDescriptor = {
+  // Address descriptor to be returned from the Stage 2 page table walk.
+  // Fault metadata (access, write) comes from the originating access, while
+  // Stage 2 permission checks use s2_accdesc (which is AccessType_TTW on s2fs1walk).
+  var addrdesc = base_AddressDescriptor(orig_accdesc);
+  addrdesc.vaddress = va;
+  addrdesc.fault.write = orig_accdesc.write;
+  addrdesc.fault.access = orig_accdesc;
+  addrdesc.fault.secondstage = true;
+  addrdesc.fault.s2fs1walk = s2_accdesc.acctype == AccessType_TTW;
+  addrdesc.fault.ipaddress.address = ipa;
+
+  if ipa_out_of_range(ipa) then {
+    addrdesc.fault.statuscode = Fault_Translation;
+    addrdesc.fault.level = 0;
+    return addrdesc
+  };
+
+  let baseaddress = get_s2_translation_base_address();
+  let ipa_64 = sail_zero_extend(ipa, 64);
+  var descaddress = get_TTEntryAddress(0, ipa_64, baseaddress);
+
+  foreach (level from 0 to 3) {
+    addrdesc.fault.level = level;
+
+    let walkaccess = create_AccessDescriptorS2TTW(s2_accdesc);
+    let descriptor = read_memory(8, descaddress, walkaccess);
+
+    match decode_desc_type(descriptor, level) {
+      DescriptorType_Table => {
+        // Stage 2 table descriptors do not carry hierarchical permission bits.
+        let next_baseaddress = 0x00 @ descriptor[47..12] @ 0x000;
+        assert (level < 3, "Table entry at level 3");
+        descaddress = get_TTEntryAddress(level + 1, ipa_64, next_baseaddress);
+        ()
+      },
+      DescriptorType_Leaf => {
+        // ASL checks the access flag before leaf permission checks.
+        if not_bool(leaf_access_flag_set(descriptor)) then {
+          addrdesc.fault.statuscode = Fault_AccessFlag;
+          return addrdesc
+        };
+
+        if leaf_dirty_bit_set(descriptor) then {
+          fail("Dirty bit set in Stage 2 translation descriptor")
+        };
+
+        let perms = extract_s2_perms_leaf(descriptor);
+        if not_bool(check_s2_permission(perms, s2_accdesc)) then {
+          addrdesc.fault.statuscode = Fault_Permission;
+          if s2_accdesc.acctype == AccessType_GPR & s2_accdesc.read & not_bool(perms.allow_read) then {
+            addrdesc.fault.write = false;
+          };
+          return addrdesc
+        };
+
+        let offset = 12 + (3 - level) * 9;
+        let out_pa = 0x00 @ descriptor[47..offset] @ ipa[offset - 1 .. 0];
+        addrdesc.fault = base_FaultRecord(orig_accdesc);
+        addrdesc.paddress.address = out_pa;
+        addrdesc.tlbcontext.includes_s2_name = true;
+        addrdesc.tlbcontext.ia = ipa_64;
+        addrdesc.tlbcontext.level = level;
+        return addrdesc
+      },
+      DescriptorType_Invalid => {
+        addrdesc.fault.statuscode = Fault_Translation;
+        return addrdesc
+      }
+    }
+  };
+  exit()
+}
+
+function pgt_walk(regime : Regime, va : bits(64), accdesc : AccessDescriptor, s2_enabled : bool) -> AddressDescriptor = {
   let varange = regime_varange(regime, va);
 
   let baseaddress = get_translation_base_address(regime, varange);
@@ -228,7 +383,17 @@ function pgt_walk(regime : Regime, va : bits(64), accdesc : AccessDescriptor) ->
     addrdesc.fault.level = level;
 
     let walkaccess = create_AccessDescriptorTTW(level == 0, varange);
-    let descriptor = read_memory(8, descaddress, walkaccess);
+    let desc_pa : bits(56) =
+      if s2_enabled then {
+        let s2_walkdesc = s2_pgt_walk(descaddress, va, walkaccess, accdesc);
+        if is_fault(s2_walkdesc) then {
+          return s2_walkdesc
+        };
+        s2_walkdesc.paddress.address
+      } else {
+        descaddress
+      };
+    let descriptor = read_memory(8, desc_pa, walkaccess);
 
     match decode_desc_type(descriptor, level) {
       DescriptorType_Table => {
@@ -329,7 +494,7 @@ function handle_fault (addrdesc : AddressDescriptor) -> unit = {
   let source_el = fault.access.el;
   let regime = addrdesc.tlbcontext.regime;
   let target_el : bits(2) =
-    if regime == Regime_EL2 | regime == Regime_EL20 | (source_el == 0b00 & effective_tge()) then {
+    if fault.secondstage | regime == Regime_EL2 | regime == Regime_EL20 | (source_el == 0b00 & effective_tge()) then {
       0b10
     } else {
       0b01
@@ -372,13 +537,17 @@ function handle_fault (addrdesc : AddressDescriptor) -> unit = {
     };
 
   // Build ISS (Instruction Specific Syndrome)
+  let s1ptw = if fault.s2fs1walk then 0b1 else 0b0;
   let wnr = if fault.write then 0b1 else 0b0;
-  let iss = sail_zero_extend(wnr @ dfsc, 25);
+  let iss = sail_zero_extend(s1ptw @ wnr @ dfsc, 25);
   let esr = sail_zero_extend((ec @ il) @ iss, 64);
 
   if target_el == 0b10 then {
     ESR_EL2 = esr;
     FAR_EL2 = vaddress;
+    if fault.secondstage then {
+      HPFAR_EL2 = sail_zero_extend(fault.ipaddress.address[55..12] @ 0x0, 64);
+    };
     ELR_EL2 = _PC;
   } else {
     ESR_EL1 = esr;
@@ -391,20 +560,30 @@ function handle_fault (addrdesc : AddressDescriptor) -> unit = {
 
 function translate_address(va, access_size, accdesc) = {
   let regime = translation_regime(accdesc.el);
+  let s1_enabled = stage1_enabled(regime, accdesc.el);
+  let s2_enabled = (regime == Regime_EL10) & stage2_enabled();
 
-  if not_bool(stage1_enabled(regime, accdesc.el)) then {
+  // If both Stage 1 and Stage 2 are disabled for this regime, bypass translation.
+  if not_bool(s1_enabled) & not_bool(s2_enabled) then {
     return Some(truncate(va, addr_size'))
   };
 
   // Announce translation start
-  let varange = regime_varange(regime, va);
-  let cnp = slice(get_ttbr(regime, varange), 0, 1);
-  let asid = ASID_read(regime);
+  let cnp =
+    if s1_enabled then {
+      let varange = regime_varange(regime, va);
+      slice(get_ttbr(regime, varange), 0, 1)
+    } else {
+      slice(VTTBR_EL2, 0, 1)
+    };
+
+  let asid = if s1_enabled then ASID_read(regime) else 0x0000;
+  let vmid = if s2_enabled then VMID_read() else 0x0000;
 
   let tsi : TranslationStartInfo = struct {
     ss = SS_NonSecure,
     regime = regime,
-    vmid = 0x0000,
+    vmid = vmid,
     asid = asid,
     va = va,
     cnp = cnp,
@@ -414,19 +593,48 @@ function translate_address(va, access_size, accdesc) = {
   sail_translation_start(tsi);
 
   var addrdesc =
-    if va_out_of_range(regime, va) then {
-      var ad = base_AddressDescriptor(accdesc);
-      ad.vaddress = va;
-      ad.fault.statuscode = Fault_Translation;
-      ad.fault.write = accdesc.write;
-      ad.fault.access = accdesc;
-      ad
+    if s1_enabled then {
+      if va_out_of_range(regime, va) then {
+        var ad = base_AddressDescriptor(accdesc);
+        ad.vaddress = va;
+        ad.fault.statuscode = Fault_Translation;
+        ad.fault.write = accdesc.write;
+        ad.fault.access = accdesc;
+        ad
+      } else {
+        let s1_addrdesc = pgt_walk(regime, va, accdesc, s2_enabled);
+        if is_fault(s1_addrdesc) | not_bool(s2_enabled) then {
+          s1_addrdesc
+        } else {
+          var s2_addrdesc = s2_pgt_walk(s1_addrdesc.paddress.address, va, accdesc, accdesc);
+          if not_bool(is_fault(s2_addrdesc)) then {
+            s2_addrdesc.tlbcontext.includes_s1_name = true;
+            s2_addrdesc.tlbcontext.ia = va;
+            s2_addrdesc.tlbcontext.nG = s1_addrdesc.tlbcontext.nG;
+          };
+          s2_addrdesc
+        }
+      }
     } else {
-      // Actual translation
-      pgt_walk(regime, va, accdesc)
+      // Stage 1 disabled, Stage 2 enabled (Regime_EL10): treat VA directly as IPA
+      if va[63..48] != 0x0000 then {
+        var ad = base_AddressDescriptor(accdesc);
+        ad.vaddress = va;
+        ad.fault.statuscode = Fault_Translation;
+        ad.fault.write = accdesc.write;
+        ad.fault.access = accdesc;
+        ad.fault.secondstage = true;
+        ad.fault.s2fs1walk = false;
+        ad.fault.ipaddress.address = truncate(va, 56);
+        ad.fault.level = 0;
+        ad
+      } else {
+        s2_pgt_walk(truncate(va, 56), va, accdesc, accdesc)
+      }
     };
 
   addrdesc.tlbcontext.regime = regime;
+  addrdesc.tlbcontext.vmid = vmid;
   addrdesc.tlbcontext.asid = asid;
   addrdesc.tlbcontext.cnp = cnp;
 
