@@ -67,13 +67,26 @@ function create_AccessDescriptorTTW (toplevel : bool, varange : VARange) -> Acce
   return(accdesc)
 }
 
-function stage1_enabled () -> bool = {
-  SCTLR_EL1[0] == 0b1
-}
+function effective_e2h () -> bool = HCR_EL2[34] == 0b1
+function effective_tge () -> bool = HCR_EL2[27] == 0b1
 
-function stage2_enabled () -> bool = {
-  HCR_EL2[0] == 0b1
-}
+function translation_regime (el : bits(2)) -> Regime =
+  match el {
+    0b10 => if effective_e2h() then Regime_EL20 else Regime_EL2,
+    0b00 => if effective_e2h() & effective_tge() then Regime_EL20 else Regime_EL10,
+    0b01 => Regime_EL10,
+    0b11 => fail("EL3 not supported")
+  }
+
+function stage1_enabled (regime : Regime) -> bool =
+  if regime == Regime_EL10 then
+    not_bool(effective_tge()) & (SCTLR_EL1[0] == 0b1)
+  else if regime == Regime_EL2 | regime == Regime_EL20 then
+    SCTLR_EL2[0] == 0b1
+  else fail("Unsupported translation regime")
+
+function stage2_enabled (regime : Regime) -> bool =
+  regime == Regime_EL10 & not_bool(effective_e2h() & effective_tge()) & (HCR_EL2[0] == 0b1)
 
 function get_VARange (va : bits(64)) -> VARange = {
   if va[48] == 0b0 then {
@@ -83,19 +96,33 @@ function get_VARange (va : bits(64)) -> VARange = {
   }
 }
 
-function va_out_of_range (va : bits(64)) -> bool = {
-  not_bool(va[63..48] == 0x0000 | va[63..48] == 0xFFFF)
-}
+function regime_varange (regime : Regime, va : bits(64)) -> VARange =
+  if regime == Regime_EL2 then VARange_LOWER
+  else if regime == Regime_EL10 | regime == Regime_EL20 then get_VARange(va)
+  else fail("Unsupported translation regime")
+
+function va_out_of_range (regime : Regime, va : bits(64)) -> bool =
+  if regime == Regime_EL2 then va[63..48] != 0x0000
+  else if regime == Regime_EL10 | regime == Regime_EL20 then
+    not_bool(va[63..48] == 0x0000 | va[63..48] == 0xFFFF)
+  else fail("Unsupported translation regime")
 
 function ipa_out_of_range (ipa : bits(64)) -> bool = {
   ipa[63..48] != 0x0000
 }
 
-function get_translation_base_address (varange : VARange) -> bits(56) = {
-  let ttbr : bits(64) = match varange {
-    VARange_LOWER => TTBR0_EL1,
-    VARange_UPPER => TTBR1_EL1
-  };
+function get_ttbr (regime : Regime, varange : VARange) -> bits(64) =
+  match (regime, varange) {
+    (Regime_EL10, VARange_LOWER) => TTBR0_EL1,
+    (Regime_EL10, VARange_UPPER) => TTBR1_EL1,
+    (Regime_EL20, VARange_LOWER) => TTBR0_EL2,
+    (Regime_EL20, VARange_UPPER) => TTBR1_EL2,
+    (Regime_EL2, _) => TTBR0_EL2,
+    _ => fail("Unsupported translation regime")
+  }
+
+function get_translation_base_address (regime : Regime, varange : VARange) -> bits(56) = {
+  let ttbr : bits(64) = get_ttbr(regime, varange);
   var baddr = sail_zeros(56);
   baddr[47 .. 5] = ttbr[47 .. 5];
   return baddr
@@ -107,12 +134,13 @@ function get_s2_translation_base_address () -> bits(56) = {
   return baddr
 }
 
-function ASID_read () -> bits(16) = {
-  if slice(TCR_EL1, 22, 1) == sail_zeros(1) then
-    slice(TTBR0_EL1, 48, 16)
-  else
-    slice(TTBR1_EL1, 48, 16)
-}
+function ASID_read (regime : Regime) -> bits(16) =
+  match regime {
+    Regime_EL10 => slice(if TCR_EL1[22] == 0b0 then TTBR0_EL1 else TTBR1_EL1, 48, 16),
+    Regime_EL20 => slice(if TCR_EL2[22] == 0b0 then TTBR0_EL2 else TTBR1_EL2, 48, 16),
+    Regime_EL2 => 0x0000,
+    _ => fail("Unsupported translation regime")
+  }
 
 function VMID_read () -> bits(16) = {
   slice(VTTBR_EL2, 48, 16)
@@ -127,13 +155,14 @@ function is_fault (addrdesc : AddressDescriptor) -> bool = {
 
 /* If it returns true, the access is allowed */
 function check_permission (
+  regime : Regime,
   perms : Permissions,
   accdesc : AccessDescriptor
 ) -> bool = {
   let at_el0 = accdesc.el == 0b00;
 
   if accdesc.acctype == AccessType_IFETCH then {
-    if at_el0 then {
+    if regime == Regime_EL2 | at_el0 then {
       return perms.allow_unprivileged_exec;
     } else {
       return perms.allow_privileged_exec;
@@ -232,7 +261,7 @@ function s2_pgt_walk(
         };
 
         let perms = extract_s2_perms_leaf(descriptor);
-        if not_bool(check_permission(perms, accdesc)) then {
+        if not_bool(check_permission(Regime_EL10, perms, accdesc)) then {
           addrdesc.fault.statuscode = Fault_Permission;
           if accdesc.acctype == AccessType_GPR & accdesc.read & not_bool(perms.allow_read) then {
             addrdesc.fault.write = false;
@@ -296,6 +325,7 @@ function translate_s2(
 }
 
 function pgt_walk(tsi : TranslationStartInfo, s2_cnp : option(bits(1))) -> AddressDescriptor = {
+  let regime = tsi.regime;
   let va = tsi.va;
   let accdesc = tsi.accdesc;
   // Address descriptor to be returned from the page table walk
@@ -303,13 +333,13 @@ function pgt_walk(tsi : TranslationStartInfo, s2_cnp : option(bits(1))) -> Addre
   addrdesc.vaddress = va;
   addrdesc.fault.write = accdesc.write;
 
-  if va_out_of_range(va) then {
+  if va_out_of_range(regime, va) then {
     addrdesc.fault.statuscode = Fault_Translation;
     return addrdesc
   };
 
-  let varange = get_VARange(va);
-  let baseaddress = get_translation_base_address(varange);
+  let varange = regime_varange(regime, va);
+  let baseaddress = get_translation_base_address(regime, varange);
   var descaddress = get_TTEntryAddress(0, va, baseaddress);
 
   foreach (level from 0 to 3) {
@@ -332,7 +362,7 @@ function pgt_walk(tsi : TranslationStartInfo, s2_cnp : option(bits(1))) -> Addre
     match decode_desc_type(descriptor, level) {
       DescriptorType_Table => {
         let perms = extract_perms_table(descriptor);
-        if not_bool(check_permission(perms, accdesc)) then {
+        if not_bool(check_permission(regime, perms, accdesc)) then {
           addrdesc.fault.statuscode = Fault_Permission;
           return addrdesc
         };
@@ -354,7 +384,7 @@ function pgt_walk(tsi : TranslationStartInfo, s2_cnp : option(bits(1))) -> Addre
         };
 
         let perms = extract_perms_leaf(descriptor);
-        if not_bool(check_permission(perms, accdesc)) then {
+        if not_bool(check_permission(regime, perms, accdesc)) then {
           addrdesc.fault.statuscode = Fault_Permission;
           return addrdesc
         };
@@ -365,7 +395,7 @@ function pgt_walk(tsi : TranslationStartInfo, s2_cnp : option(bits(1))) -> Addre
         addrdesc.tlbcontext.includes_s1_name = true;
         addrdesc.tlbcontext.ia = va;
         addrdesc.tlbcontext.level = level;
-        addrdesc.tlbcontext.nG = descriptor[11..11];
+        addrdesc.tlbcontext.nG = if regime == Regime_EL2 then 0b0 else descriptor[11..11];
         return addrdesc
       },
       DescriptorType_Invalid => {
@@ -423,7 +453,10 @@ function handle_fault (addrdesc : AddressDescriptor) -> unit = {
   let fault : FaultRecord = addrdesc.fault;
   let vaddress = addrdesc.vaddress;
   let source_el = fault.access.el;
-  let target_el : bits(2) = if fault.secondstage then 0b10 else 0b01;
+  let regime = addrdesc.tlbcontext.regime;
+  let target_el : bits(2) =
+    if fault.secondstage | regime == Regime_EL2 | regime == Regime_EL20 | (source_el == 0b00 & effective_tge())
+    then 0b10 else 0b01;
 
   // Determine Exception Class (EC)
   var ec = 0b000000;
@@ -470,7 +503,9 @@ function handle_fault (addrdesc : AddressDescriptor) -> unit = {
   if target_el == 0b10 then {
     ESR_EL2 = esr;
     FAR_EL2 = vaddress;
-    HPFAR_EL2 = sail_zero_extend(fault.ipaddress.address[55..12] @ 0x0, 64);
+    if fault.secondstage then {
+      HPFAR_EL2 = sail_zero_extend(fault.ipaddress.address[55..12] @ 0x0, 64);
+    };
     ELR_EL2 = _PC;
   } else {
     ESR_EL1 = esr;
@@ -482,17 +517,10 @@ function handle_fault (addrdesc : AddressDescriptor) -> unit = {
 }
 
 function translate_address(va, access_size, accdesc) = {
-  // EL2 executes outside the EL1&0 two-stage translation regime;
-  // EL2 Stage-1 translation is not yet implemented.
-  if accdesc.el == 0b11 then {
-    fail("EL3 not supported")
-  };
-  if accdesc.el == 0b10 then {
-    return Some(truncate(va, addr_size'))
-  };
+  let regime = translation_regime(accdesc.el);
 
-  let s1_enabled = stage1_enabled();
-  let s2_enabled = stage2_enabled();
+  let s1_enabled = stage1_enabled(regime);
+  let s2_enabled = stage2_enabled(regime);
 
   if not_bool(s1_enabled) & not_bool(s2_enabled) then {
     return Some(truncate(va, addr_size'))
@@ -505,7 +533,7 @@ function translate_address(va, access_size, accdesc) = {
 
   let base_tsi : TranslationStartInfo = struct {
     ss = SS_NonSecure,
-    regime = Regime_EL10,
+    regime = regime,
     stage = TranslationStage_S2,
     vmid = vmid,
     asid = 0x0000,
@@ -519,13 +547,8 @@ function translate_address(va, access_size, accdesc) = {
     if not_bool(s1_enabled) then {
       translate_s2(base_tsi, s2_cnp, va, access_size, accdesc)
     } else {
-      let cnp =
-        if get_VARange(va) == VARange_LOWER then {
-          slice(TTBR0_EL1, 0, 1)
-        } else {
-          slice(TTBR1_EL1, 0, 1)
-        };
-      let asid = ASID_read();
+      let cnp = slice(get_ttbr(regime, regime_varange(regime, va)), 0, 1);
+      let asid = ASID_read(regime);
       let tsi = { base_tsi with stage = TranslationStage_S1, asid = asid, cnp = cnp };
       sail_translation_start(tsi);
 
@@ -546,7 +569,7 @@ function translate_address(va, access_size, accdesc) = {
           }
         };
 
-      res.tlbcontext.regime = Regime_EL10;
+      res.tlbcontext.regime = regime;
       res.tlbcontext.vmid = vmid;
       res.tlbcontext.asid = asid;
       res.tlbcontext.cnp = cnp;
