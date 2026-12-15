@@ -216,14 +216,28 @@ function take_exception(target_el : bits(2), fault : option(FaultRecord)) -> uni
       0x400
     };
 
-  /* Jump to vector exception handler */
-  _PC = VBAR_EL1[63..12] @ vect_offset;
- 
-  /* Save PSTATE to SPSR_EL1 */
-  SPSR_EL1 = sail_zeros(32)@NZCV@sail_zeros(18)@DAIF@0b00@CurrentEL@0b0@SPSel;
+  let spsr_val = sail_zeros(32)@NZCV@sail_zeros(18)@DAIF@0b00@CurrentEL@0b0@SPSel;
 
-  /* Transition to EL1 and use SP_EL1 and mask interrupts*/
-  CurrentEL = 0b01;
+  match target_el {
+    0b01 => {
+      /* Jump to EL1 vector exception handler */
+      _PC = VBAR_EL1[63..12] @ vect_offset;
+      /* Save PSTATE to SPSR_EL1 */
+      SPSR_EL1 = spsr_val;
+      /* Transition to EL1 and use SP_EL1 and mask interrupts */
+      CurrentEL = 0b01;
+    },
+    0b10 => {
+      /* Jump to EL2 vector exception handler */
+      _PC = VBAR_EL2[63..12] @ vect_offset;
+      /* Save PSTATE to SPSR_EL2 */
+      SPSR_EL2 = spsr_val;
+      /* Transition to EL2 and use SP_EL2 and mask interrupts */
+      CurrentEL = 0b10;
+    },
+    _ => fail("Unsupported target exception level")
+  };
+
   SPSel = 0b1;
   DAIF = 0b1111;
 }
@@ -281,6 +295,15 @@ function handle_fault (addrdesc : AddressDescriptor) -> unit = {
 }
 
 function translate_address(va, access_size, accdesc) = {
+  // EL2 executes outside the EL1&0 translation regime;
+  // EL2 Stage-1 translation is not yet implemented.
+  if accdesc.el == 0b11 then {
+    fail("EL3 not supported")
+  };
+  if accdesc.el == 0b10 then {
+    return Some(truncate(va, addr_size'))
+  };
+
   // Check SCTLR_EL1.M to check if MMU is enabled
   if SCTLR_EL1[0] == 0b0 then {
     return Some(truncate(va, addr_size'))

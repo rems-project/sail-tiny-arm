@@ -58,31 +58,46 @@ function clause execute TLBInvalidation(op, shareability, level, t) = {
 }
 
 
-/* Supervisor Call (SVC) */
-union clause ast = SupervisorCall : bits(16)
+/* Exception-generating call: Supervisor Call (SVC) and Hypervisor Call (HVC) */
+union clause ast = ExceptionCall : (/* is_hvc */ bool, bits(16))
 
 /* SVC #imm16: 1101 0100 000 imm16 000 01 */
 function clause decode (0b11010100000@(imm16:bits(16))@0b00001) = {
-  SupervisorCall(imm16)
+  ExceptionCall(false, imm16)
 }
 
-function clause execute SupervisorCall(imm16) = {
-  let target_el = 0b01; /* SVC always targets EL1 */
+/* HVC #imm16: 1101 0100 000 imm16 000 10 */
+function clause decode (0b11010100000@(imm16:bits(16))@0b00010) = {
+  ExceptionCall(true, imm16)
+}
 
-  /* Save return address (next instruction after SVC) - must be done before _PC is modified */
-  ELR_EL1 = _PC + 4;
+function clause execute ExceptionCall(is_hvc, imm16) = {
+  if is_hvc then {
+    assert (CurrentEL != 0b00, "Trying to execute HVC from EL0, fault not implemented");
+  };
 
-  /* Build ESR_EL1: EC=0b010101 (SVC from AArch64), IL=1, ISS=imm16 */
-  let ec : bits(6) = 0b010101;
+  let target_el : bits(2) = if is_hvc | CurrentEL == 0b10 then 0b10 else 0b01;
+
+  /* Build ESR: EC=0b010101 (SVC) or 0b010110 (HVC), IL=1, ISS=imm16 */
+  let ec : bits(6) = if is_hvc then 0b010110 else 0b010101;
   let il = 0b1;
   let iss : bits(25) = sail_zero_extend(imm16, 25);
-  ESR_EL1 = sail_zero_extend((ec @ il) @ iss, 64);
+  let esr = sail_zero_extend((ec @ il) @ iss, 64);
+
+  /* Save return address (next instruction) and syndrome - must be done before _PC is modified */
+  if target_el == 0b10 then {
+    ELR_EL2 = _PC + 4;
+    ESR_EL2 = esr;
+  } else {
+    ELR_EL1 = _PC + 4;
+    ESR_EL1 = esr;
+  };
 
   take_exception(target_el, None())
 }
 
 
-/* Exception Return (ERET) - EL1 only */
+/* Exception Return (ERET) - EL1 and EL2 */
 union clause ast = ExceptionReturn : unit
 
 /* ERET: 1101 0110 1001 1111 0000 0011 1110 0000 */
@@ -92,15 +107,21 @@ function clause decode (0b11010110100111110000001111100000) = {
 
 function clause execute ExceptionReturn() = {
   assert (CurrentEL != 0b00, "Trying to ERET from EL0, fault not implemented");
+  let (elr, spsr) : (bits(64), bits(64)) =
+    match CurrentEL {
+      0b01 => (ELR_EL1, SPSR_EL1),
+      0b10 => (ELR_EL2, SPSR_EL2),
+      _ => fail("EL3 not supported")
+    };
+
   /* Set PC to the exception link register (no +4 increment) */
-  _PC = ELR_EL1;
+  _PC = elr;
   sail_return_exception(());
 
-  /* Read saved program status register */
-  let spsr = SPSR_EL1;
+  /* Check saved program status register */
   assert (spsr[4..4] == 0b0, "AArch32 not supported");
-  assert (spsr[3..2] == 0b00 | spsr[3..2] == 0b01,
-          "EL2 and EL3 not supported");
+  assert (unsigned(spsr[3..2]) <= unsigned(CurrentEL),
+          "Cannot ERET to a higher exception level");
   assert (spsr[3..0] != 0b0001, "Can't have SPSel set to 1 in EL0");
 
   NZCV = spsr[31..28];
