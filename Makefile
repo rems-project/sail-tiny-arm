@@ -15,6 +15,7 @@ rocq-snapshot:
 
 check:
 	sail $(SAIL_OPTS) --just-check $(MODEL)
+	sail $(SAIL_OPTS) -D SYSTEM_TINY_ARM --just-check $(MODEL)
 
 interactive:
 	sail $(SAIL_OPTS) -i $(MODEL)
