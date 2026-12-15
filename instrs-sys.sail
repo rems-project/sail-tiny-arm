@@ -11,24 +11,27 @@ function decodeTLBI(op1, CRn, CRm, op2, Rt) = {
   let t : reg_index = unsigned(Rt);
   let (tlbi_op, shareability, level) : (TLBIOp, Shareability, TLBILevel) =
     match (op1, CRn, CRm, op2) {
-      /* TLBI ALL (TLBI ALLE1) */
+      /* TLBI ALL (TLBI ALLE1, TLBI ALLE1IS) */
       (0b100, 0b1000, 0b0111, 0b100) => (TLBIOp_ALL, Shareability_NSH, TLBILevel_Any),
-      /* TLBI by VMID, all ASIDs (TLBI VMALLE1IS) */
+      (0b100, 0b1000, 0b0011, 0b100) => (TLBIOp_ALL, Shareability_ISH, TLBILevel_Any),
+      /* TLBI by VMID, all ASIDs (TLBI VMALLE1, TLBI VMALLE1IS) */
+      (0b000, 0b1000, 0b0111, 0b000) => (TLBIOp_VMALL, Shareability_NSH, TLBILevel_Any),
       (0b000, 0b1000, 0b0011, 0b000) => (TLBIOp_VMALL, Shareability_ISH, TLBILevel_Any),
-      /* TLBI by VA (TLBI VAE1IS) */
+      /* TLBI by VA (TLBI VAE1IS, TLBI VAE1) */
       (0b000, 0b1000, 0b0011, 0b001) => (TLBIOp_VA, Shareability_ISH, TLBILevel_Any),
-      /* TLBI by VA (TLBI VAE1) */
       (0b000, 0b1000, 0b0111, 0b001) => (TLBIOp_VA, Shareability_NSH, TLBILevel_Any),
-      /* TLBI by ASID (TLBI ASIDE1IS) */
+      /* TLBI by ASID (TLBI ASIDE1IS, TLBI ASIDE1) */
       (0b000, 0b1000, 0b0011, 0b010) => (TLBIOp_ASID, Shareability_ISH, TLBILevel_Any),
-      /* TLBI by VA, all ASIDs (TLBI VAAE1IS) */
+      (0b000, 0b1000, 0b0111, 0b010) => (TLBIOp_ASID, Shareability_NSH, TLBILevel_Any),
+      /* TLBI by VA, all ASIDs (TLBI VAAE1IS, TLBI VAAE1) */
       (0b000, 0b1000, 0b0011, 0b011) => (TLBIOp_VAA, Shareability_ISH, TLBILevel_Any),
-      /* TLBI by VA, last-level only (TLBI VALE1IS) */
-      (0b000, 0b1000, 0b0011, 0b101) => (TLBIOp_VA, Shareability_ISH, TLBILevel_Last),
-      /* TLBI by VA, all ASIDs, last-level only (TLBI VAALE1IS) */
-      (0b000, 0b1000, 0b0011, 0b111) => (TLBIOp_VAA, Shareability_ISH, TLBILevel_Last),
-      /* TLBI by VA, all ASIDs (TLBI VAAE1) */
       (0b000, 0b1000, 0b0111, 0b011) => (TLBIOp_VAA, Shareability_NSH, TLBILevel_Any),
+      /* TLBI by VA, last-level only (TLBI VALE1IS, TLBI VALE1) */
+      (0b000, 0b1000, 0b0011, 0b101) => (TLBIOp_VA, Shareability_ISH, TLBILevel_Last),
+      (0b000, 0b1000, 0b0111, 0b101) => (TLBIOp_VA, Shareability_NSH, TLBILevel_Last),
+      /* TLBI by VA, all ASIDs, last-level only (TLBI VAALE1IS, TLBI VAALE1) */
+      (0b000, 0b1000, 0b0011, 0b111) => (TLBIOp_VAA, Shareability_ISH, TLBILevel_Last),
+      (0b000, 0b1000, 0b0111, 0b111) => (TLBIOp_VAA, Shareability_NSH, TLBILevel_Last),
       _ => fail("Unsupported TLBI operation encoding")
     };
   TLBInvalidation(tlbi_op, shareability, level, t)
