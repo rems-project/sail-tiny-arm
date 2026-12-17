@@ -81,30 +81,35 @@ function is_fault (addrdesc : AddressDescriptor) -> bool = {
   }
 }
 
-/* If it returns true, the access is allowed */
+/* Check permissions and update fault on permission failure */
 function check_permission (
+  fault_in : FaultRecord,
   perms : Permissions,
   accdesc : AccessDescriptor
-) -> bool = {
+) -> FaultRecord = {
+  var fault = fault_in;
   let at_el0 = accdesc.el == 0b00;
 
   if accdesc.acctype == AccessType_IFETCH then {
-    if at_el0 then {
-      return perms.allow_unprivileged_exec;
-    } else {
-      return perms.allow_privileged_exec;
-    }
+    let allowed = if at_el0 then perms.allow_unprivileged_exec else perms.allow_privileged_exec;
+    if not_bool(allowed) then {
+      fault.statuscode = Fault_Permission;
+    };
+    return fault;
   };
 
-  if accdesc.write & not_bool(perms.allow_write) then {
-    return false;
+  let allow_read = if at_el0 then perms.allow_unprivileged_data else true;
+  let allow_write = perms.allow_write & allow_read;
+
+  if accdesc.read & not_bool(allow_read) then {
+    fault.statuscode = Fault_Permission;
+    fault.write = false;
+  } else if accdesc.write & not_bool(allow_write) then {
+    fault.statuscode = Fault_Permission;
+    fault.write = true;
   };
 
-  if at_el0 & not_bool(perms.allow_unprivileged_data) then {
-    return false;
-  };
-
-  return true;
+  return fault;
 }
 
 function get_TTEntryAddress (level : range(0, 3), ia : bits(64), baseaddress : bits(56)) -> bits(56) = {
@@ -147,7 +152,6 @@ function pgt_walk(va : bits(64), accdesc : AccessDescriptor) -> AddressDescripto
   // Address descriptor to be returned from the page table walk
   var addrdesc = base_AddressDescriptor(accdesc);
   addrdesc.vaddress = va;
-  addrdesc.fault.write = accdesc.write;
   addrdesc.fault.access = accdesc;
 
   foreach (level from 0 to 3) {
@@ -159,8 +163,8 @@ function pgt_walk(va : bits(64), accdesc : AccessDescriptor) -> AddressDescripto
     match decode_desc_type(descriptor, level) {
       DescriptorType_Table => {
         let perms = extract_perms_table(descriptor);
-        if not_bool(check_permission(perms, accdesc)) then {
-          addrdesc.fault.statuscode = Fault_Permission;
+        addrdesc.fault = check_permission(addrdesc.fault, perms, accdesc);
+        if is_fault(addrdesc) then {
           return addrdesc
         };
 
@@ -181,8 +185,8 @@ function pgt_walk(va : bits(64), accdesc : AccessDescriptor) -> AddressDescripto
         };
 
         let perms = extract_perms_leaf(descriptor);
-        if not_bool(check_permission(perms, accdesc)) then {
-          addrdesc.fault.statuscode = Fault_Permission;
+        addrdesc.fault = check_permission(addrdesc.fault, perms, accdesc);
+        if is_fault(addrdesc) then {
           return addrdesc
         };
 
@@ -311,7 +315,6 @@ function translate_address(va, access_size, accdesc) = {
       var addrdesc = base_AddressDescriptor(accdesc);
       addrdesc.vaddress = va;
       addrdesc.fault.statuscode = Fault_Translation;
-      addrdesc.fault.write = accdesc.write;
       addrdesc.fault.access = accdesc;
       addrdesc
     } else {
