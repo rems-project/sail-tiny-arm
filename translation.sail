@@ -217,7 +217,7 @@ function take_exception(target_el : bits(2), fault : option(FaultRecord)) -> uni
     };
 
   /* Jump to vector exception handler */
-  _PC = VBAR_EL1[63..12] @ vect_offset;
+  _PC = VBAR_EL1[63..11] @ vect_offset[10..0];
  
   /* Save PSTATE to SPSR_EL1 */
   SPSR_EL1 = sail_zeros(32)@NZCV@sail_zeros(18)@DAIF@0b00@CurrentEL@0b0@SPSel;
