@@ -168,6 +168,12 @@ function read_sys_reg(sys_reg_id) = {
     0b11@0b000@0b1100@0b0000@0b000 => { check_sys_reg_el(0b01); sail_sys_reg_read(sys_reg_id, ref VBAR_EL1) },
     0b11@0b011@0b0100@0b0010@0b000 => { check_sys_reg_el(0b00); sail_zero_extend(NZCV @ 0x0000000, 64) },
     0b11@0b011@0b0100@0b0010@0b001 => { check_daif_access(); sail_zero_extend(DAIF @ 0b000000, 64) },
+    /* EL2 exception/fault system registers (op1 = 0b100) */
+    0b11@0b100@0b0100@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref SPSR_EL2) },
+    0b11@0b100@0b0100@0b0000@0b001 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref ELR_EL2) },
+    0b11@0b100@0b0101@0b0010@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref ESR_EL2) },
+    0b11@0b100@0b0110@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref FAR_EL2) },
+    0b11@0b100@0b1100@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_read(sys_reg_id, ref VBAR_EL2) },
     _ => fail("Unsupported System Register")
   }
 }
@@ -193,6 +199,12 @@ function write_sys_reg(sys_reg_id, value) = {
     0b11@0b000@0b1100@0b0000@0b000 => { check_sys_reg_el(0b01); sail_sys_reg_write(sys_reg_id, ref VBAR_EL1, value) },
     0b11@0b011@0b0100@0b0010@0b000 => { check_sys_reg_el(0b00); NZCV = value[31..28] },
     0b11@0b011@0b0100@0b0010@0b001 => { check_daif_access(); DAIF = value[9..6] },
+    /* EL2 exception/fault system registers (op1 = 0b100) */
+    0b11@0b100@0b0100@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref SPSR_EL2, value) },
+    0b11@0b100@0b0100@0b0000@0b001 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref ELR_EL2, value) },
+    0b11@0b100@0b0101@0b0010@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref ESR_EL2, value) },
+    0b11@0b100@0b0110@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref FAR_EL2, value) },
+    0b11@0b100@0b1100@0b0000@0b000 => { check_sys_reg_el(0b10); sail_sys_reg_write(sys_reg_id, ref VBAR_EL2, value) },
     _ => fail("Unsupported System Register")
   }
 }
