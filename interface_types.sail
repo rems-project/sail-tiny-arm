@@ -323,9 +323,12 @@ struct AddressDescriptor = {
   vaddress : bits(64)
 }
 
+enum TranslationStage = {TranslationStage_S1, TranslationStage_S2}
+
 struct TranslationStartInfo = {
   ss : SecurityState,
   regime : Regime,
+  stage : TranslationStage,
   vmid : bits(16),
   asid : bits(16),
   va : bits(64),
