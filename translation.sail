@@ -114,6 +114,10 @@ function ASID_read () -> bits(16) = {
     slice(TTBR1_EL1, 48, 16)
 }
 
+function VMID_read () -> bits(16) = {
+  slice(VTTBR_EL2, 48, 16)
+}
+
 function is_fault (addrdesc : AddressDescriptor) -> bool = {
   match addrdesc.fault.statuscode {
     Fault_None => false,

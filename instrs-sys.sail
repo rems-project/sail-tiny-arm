@@ -13,6 +13,14 @@ function decodeTLBI(op1, CRn, CRm, op2, Rt) = {
     match (op1, CRn, CRm, op2) {
       /* TLBI ALL (TLBI ALLE1) */
       (0b100, 0b1000, 0b0111, 0b100) => (TLBIOp_ALL, Shareability_NSH, TLBILevel_Any),
+      /* TLBI Stage 1 & 2 by VMID (TLBI VMALLS12E1, TLBI VMALLS12E1IS) */
+      (0b100, 0b1000, 0b0111, 0b110) => (TLBIOp_VMALLS12, Shareability_NSH, TLBILevel_Any),
+      (0b100, 0b1000, 0b0011, 0b110) => (TLBIOp_VMALLS12, Shareability_ISH, TLBILevel_Any),
+      /* TLBI Stage 2 by IPA (TLBI IPAS2E1, IPAS2E1IS, IPAS2LE1, IPAS2LE1IS) */
+      (0b100, 0b1000, 0b0100, 0b001) => (TLBIOp_IPAS2, Shareability_NSH, TLBILevel_Any),
+      (0b100, 0b1000, 0b0000, 0b001) => (TLBIOp_IPAS2, Shareability_ISH, TLBILevel_Any),
+      (0b100, 0b1000, 0b0100, 0b101) => (TLBIOp_IPAS2, Shareability_NSH, TLBILevel_Last),
+      (0b100, 0b1000, 0b0000, 0b101) => (TLBIOp_IPAS2, Shareability_ISH, TLBILevel_Last),
       /* TLBI by VMID, all ASIDs (TLBI VMALLE1IS) */
       (0b000, 0b1000, 0b0011, 0b000) => (TLBIOp_VMALL, Shareability_ISH, TLBILevel_Any),
       /* TLBI by VA (TLBI VAE1IS) */
@@ -39,22 +47,30 @@ function decodeASID(v: bits(64)) -> bits(16) = v[63..48]
 function decodeVA(v: bits(64)) -> bits(64) =
   sail_zero_extend(v[43..0] @ 0x000, 64)
 
+function decodeIPA(v: bits(64)) -> bits(64) =
+  sail_zero_extend(v[35..0] @ 0x000, 64)
+
+function s1_tlbi_vmid() -> option(bits(16)) =
+  if stage2_enabled() then Some(VMID_read()) else None()
+
 function clause execute TLBInvalidation(op, shareability, level, t) = {
   _PC = _PC + 4;
 
-  let (va, asid) : (option(bits(64)), option(bits(16))) =
+  let (addr, asid, vmid) : (option(bits(64)), option(bits(16)), option(bits(16))) =
     match op {
-      TLBIOp_ALL => (None(), None()),
-      TLBIOp_VMALL => (None(), None()),
+      TLBIOp_ALL => (None(), None(), None()),
+      TLBIOp_VMALL => (None(), None(), s1_tlbi_vmid()),
+      TLBIOp_VMALLS12 => (None(), None(), Some(VMID_read())),
+      TLBIOp_IPAS2 => (Some(decodeIPA(X(t))), None(), Some(VMID_read())),
       TLBIOp_VA => {
         let v = X(t);
-        (Some(decodeVA(v)), Some(decodeASID(v)))
+        (Some(decodeVA(v)), Some(decodeASID(v)), s1_tlbi_vmid())
       },
-      TLBIOp_ASID => (None(), Some(decodeASID(X(t)))),
-      TLBIOp_VAA => (Some(decodeVA(X(t))), None()),
+      TLBIOp_ASID => (None(), Some(decodeASID(X(t))), s1_tlbi_vmid()),
+      TLBIOp_VAA => (Some(decodeVA(X(t))), None(), s1_tlbi_vmid()),
       _ => return ()
     };
-  reportTLBI(op, shareability, level, va, asid);
+  reportTLBI(op, shareability, level, addr, asid, vmid);
 }
 
 
